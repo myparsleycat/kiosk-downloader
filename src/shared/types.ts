@@ -23,6 +23,7 @@ export interface ProxySettings {
 
 interface ToastData {
     description?: string;
+    variant?: "error";
 }
 
 export interface TitleBarOverlaySyncOptions {

@@ -171,6 +171,10 @@ function MainComponent() {
 
   React.useEffect(() => {
     const offToast = window.api.on("fn:toast", (message, data) => {
+      if (data?.variant === "error") {
+        toast.error(message, { description: data.description });
+        return;
+      }
       toast(message, data);
     });
 

@@ -55,6 +55,7 @@ import {
   UPLOAD_CHUNK_RETRY_MIN,
 } from "@shared/settings";
 import type { AppStatus, MegaAccountState } from "@shared/types";
+import type { UpdateVerificationFailure } from "@shared/updater";
 import { formatSize } from "@shared/utils";
 import { clamp } from "es-toolkit";
 import {
@@ -199,6 +200,7 @@ function getUpdaterStatusText(options: {
   updateDownloaded: boolean;
   updateAvailable: boolean;
   releaseVersion: string | null;
+  verificationFailure: UpdateVerificationFailure | null;
 }) {
   if (options.strategy === "unsupported") {
     return "이 빌드에서는 자동 업데이트를 지원하지 않습니다.";
@@ -214,6 +216,12 @@ function getUpdaterStatusText(options: {
   }
   if (options.updateDownloaded && options.releaseVersion) {
     return `v${options.releaseVersion} 설치 준비 완료`;
+  }
+  if (options.verificationFailure === "transient" && options.releaseVersion) {
+    return `v${options.releaseVersion} 빌드 출처를 확인하지 못했습니다 (네트워크 문제). 다시 시도할 수 있습니다.`;
+  }
+  if (options.verificationFailure === "rejected" && options.releaseVersion) {
+    return `v${options.releaseVersion} 설치 파일이 공식 릴리스 빌드로 확인되지 않아 설치하지 않았습니다.`;
   }
   if (options.updateAvailable && options.releaseVersion) {
     return options.strategy === "manual"
@@ -237,6 +245,7 @@ export function SettingsView() {
   const releaseVersion = useUpdaterStore((state) => state.releaseVersion);
   const isChecking = useUpdaterStore((state) => state.isChecking);
   const isDownloading = useUpdaterStore((state) => state.isDownloading);
+  const verificationFailure = useUpdaterStore((state) => state.verificationFailure);
   const setShouldPromptForUpdate = useUpdaterStore((state) => state.setShouldPromptForUpdate);
   const settingsSection = useAppNavigation((state) => state.settingsSection);
   const setSettingsSection = useAppNavigation((state) => state.setSettingsSection);
@@ -452,12 +461,14 @@ export function SettingsView() {
                         updateDownloaded,
                         updateAvailable,
                         releaseVersion,
+                        verificationFailure,
                       })}
                       control={
                         updaterStrategy === "nsis" &&
                         updateAvailable &&
                         !updateDownloaded &&
-                        (updaterMode === "notify" ||
+                        (verificationFailure !== null ||
+                          updaterMode === "notify" ||
                           settings["general.autoUpdateMode"] === "notify") ? (
                           <Button
                             type="button"
@@ -477,7 +488,7 @@ export function SettingsView() {
                                 .finally(() => setIsUpdateActionPending(false));
                             }}
                           >
-                            다운로드
+                            {verificationFailure ? "다시 시도" : "다운로드"}
                           </Button>
                         ) : updaterStrategy === "nsis" && updateDownloaded ? (
                           <Button

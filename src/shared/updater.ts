@@ -11,6 +11,10 @@ export interface UpdaterReleaseNotes {
     translatedLanguage: ReleaseNoteTranslationLanguage | null;
 }
 
+// transient: the bundle or Sigstore trust data could not be fetched, so the check is retried.
+// rejected: the downloaded installer is not attested by the release workflow.
+export type UpdateVerificationFailure = "transient" | "rejected";
+
 export interface UpdaterStatus {
     mode: AutoUpdateMode;
     strategy: UpdateStrategy;
@@ -21,6 +25,7 @@ export interface UpdaterStatus {
     shouldPromptForUpdate: boolean;
     isChecking: boolean;
     isDownloading: boolean;
+    verificationFailure: UpdateVerificationFailure | null;
 }
 
 export const GITHUB_RELEASES_LATEST_URL =

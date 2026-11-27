@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import path from "node:path";
 
 import isDev from "@main/lib/isDev";
 import { isPortable } from "@main/lib/isPortable";
@@ -8,6 +9,7 @@ import {
     GITHUB_RELEASES_LATEST_URL,
     type ReleaseNoteTranslationLanguage,
     type UpdateStrategy,
+    type UpdateVerificationFailure,
     type UpdaterStatus,
 } from "@shared/updater";
 import { toErrorMessage } from "@shared/utils";
@@ -18,13 +20,22 @@ import z from "zod";
 
 import type { KioskDownloader } from "..";
 
-import { snapshotFailedResponse } from "../lib/http-error";
+import { isNetworkError, TimeoutError } from "../lib/http";
+import { formatHttpError, snapshotFailedResponse } from "../lib/http-error";
+import { logCaughtError } from "../lib/logged-error";
+import {
+    SigstoreTrustUnavailableError,
+    verifyUpdateProvenance,
+    windowsAttestationBundleUrl,
+    windowsInstallerName,
+} from "./provenance";
 import { openExternal } from "./util";
 
 const require = createRequire(import.meta.url);
 const { autoUpdater } = require("electron-updater") as typeof import("electron-updater");
 
 autoUpdater.allowDowngrade = false;
+// Installing on quit would bypass the build provenance check that gates updateDownloaded.
 autoUpdater.autoInstallOnAppQuit = false;
 autoUpdater.disableDifferentialDownload = true;
 autoUpdater.autoRunAppAfterInstall = true;
@@ -80,6 +91,8 @@ export class Updater {
     private interval: ReturnType<typeof setInterval> | undefined;
     private isCheckingForUpdates = false;
     private isDownloadingUpdate = false;
+    private failedVerification: { version: string; failure: UpdateVerificationFailure } | null =
+        null;
     private hasRunInitialAutoCheck = false;
     private releaseNotesTranslationRequestId = 0;
     private nsisListenersRegistered = false;
@@ -178,18 +191,38 @@ export class Updater {
             this.updateDownloaded = false;
             this.updateAvailable = false;
             this.releaseVersion = null;
+            this.failedVerification = null;
             this.clearReleaseNotes();
             this.updateDialogDismissed = false;
             this.broadcastStatus();
         });
 
-        autoUpdater.on("update-downloaded", () => {
-            this.isCheckingForUpdates = false;
-            this.isDownloadingUpdate = false;
-            this.updateDownloaded = true;
-            this.updateDialogDismissed = false;
+        autoUpdater.on("update-downloaded", (event) => {
+            // A cached installer arrives without download-progress events, so mark the update busy
+            // here to keep checks and downloads from re-entering while it is verified.
+            this.isDownloadingUpdate = true;
             this.broadcastStatus();
-            void this.notifyUpdateReady();
+            void this.verifyDownloadedUpdate(event.version, event.downloadedFile).then(
+                (failure) => {
+                    // Transient failures are retried hourly in auto mode; toast only on a change.
+                    const alreadyReported =
+                        this.failedVerification?.version === event.version &&
+                        this.failedVerification.failure === failure;
+                    this.isCheckingForUpdates = false;
+                    this.isDownloadingUpdate = false;
+                    this.updateDownloaded = failure === null;
+                    this.failedVerification = failure ? { version: event.version, failure } : null;
+                    this.updateDialogDismissed = false;
+                    this.broadcastStatus();
+                    if (!failure) {
+                        void this.notifyUpdateReady();
+                        return;
+                    }
+                    if (!alreadyReported) {
+                        this.notifyVerificationFailed(event.version, failure);
+                    }
+                },
+            );
         });
 
         autoUpdater.on("download-progress", () => {
@@ -216,11 +249,114 @@ export class Updater {
         this.broadcastStatus();
         this.broadcastUpdateAvailable();
 
+        // Auto-download is off while a rejected build is pending, so fetch a newer release here.
+        if (
+            this.failedVerification?.failure === "rejected" &&
+            this.failedVerification.version !== version &&
+            (await this.kd.setting.get("general.autoUpdateMode")) === "auto"
+        ) {
+            void this.downloadUpdate().catch((err) => {
+                this.kd.logger.error(err, "updater.downloadUpdate");
+            });
+        }
+
         try {
             await this.translateCurrentReleaseNotes(await this.getLanguage());
         } catch (err) {
             this.kd.logger.error(err, "updater.translateReleaseNotes");
         }
+    }
+
+    // electron-updater only checks the installer against latest.yml from the same release, so the
+    // installer must also carry build provenance signed by this repository's release workflow.
+    private async verifyDownloadedUpdate(
+        version: string,
+        downloadedFile: string,
+    ): Promise<UpdateVerificationFailure | null> {
+        const bundleUrl = windowsAttestationBundleUrl(version);
+        let stage = "fetch-bundle";
+        let bundleStatus: number | undefined;
+        try {
+            const bundleJSON = await this.kd.http.consumeControlResponse(
+                bundleUrl,
+                {},
+                async (response) => {
+                    if (!response.ok) {
+                        bundleStatus = response.status;
+                        throw new Error(
+                            formatHttpError(
+                                "Attestation bundle request",
+                                await snapshotFailedResponse(response),
+                            ),
+                        );
+                    }
+                    return response.text();
+                },
+            );
+            stage = "verify-provenance";
+            await verifyUpdateProvenance({
+                bundleJSON,
+                file: downloadedFile,
+                subjectName: windowsInstallerName(version),
+                tufCachePath: path.join(app.getPath("userData"), "sigstore-tuf"),
+            });
+            return null;
+        } catch (error) {
+            const failure = isTransientVerificationFailure(error, bundleStatus)
+                ? "transient"
+                : "rejected";
+            logCaughtError(
+                this.kd.logger,
+                "updater.verifyProvenance",
+                {
+                    action: "update-downloaded",
+                    version,
+                    downloadedFile,
+                    bundleUrl,
+                    bundleStatus,
+                    stage,
+                    failure,
+                },
+                error,
+            );
+            if (isDev) {
+                this.kd.logger.debug(
+                    { version, bundleUrl },
+                    "updater.verifyProvenance: dev update configs must serve a release attested by the GitHub release workflow",
+                );
+            }
+            return failure;
+        }
+    }
+
+    // electron-updater would auto-download the rejected build again from its cache, so auto mode
+    // downloads only a different release while a rejection is pending (handleNsisUpdateAvailable).
+    private syncAutoDownload(mode: AutoUpdateMode): void {
+        autoUpdater.autoDownload =
+            mode === "auto" && this.failedVerification?.failure !== "rejected";
+    }
+
+    private getVerificationFailure(): UpdateVerificationFailure | null {
+        return this.failedVerification?.version === this.releaseVersion
+            ? this.failedVerification.failure
+            : null;
+    }
+
+    private notifyVerificationFailed(version: string, failure: UpdateVerificationFailure): void {
+        const toast =
+            failure === "transient"
+                ? {
+                      title: "업데이트를 검증하지 못했습니다",
+                      description: `네트워크 문제로 v${version}의 빌드 출처를 확인하지 못해 설치를 보류했습니다.`,
+                  }
+                : {
+                      title: "업데이트를 설치하지 않았습니다",
+                      description: `v${version} 설치 파일이 공식 릴리스 빌드로 확인되지 않았습니다.`,
+                  };
+        this.kd.ipc.broadcast("fn:toast", toast.title, {
+            description: toast.description,
+            variant: "error",
+        });
     }
 
     public async checkForUpdates(userInitiated = false): Promise<void> {
@@ -242,7 +378,7 @@ export class Updater {
         }
 
         const mode = await this.kd.setting.get("general.autoUpdateMode");
-        autoUpdater.autoDownload = mode === "auto";
+        this.syncAutoDownload(mode);
 
         if (this.updateDownloaded) {
             if (userInitiated) {
@@ -252,7 +388,11 @@ export class Updater {
             return;
         }
 
-        if (this.updateAvailable) {
+        // A rejected installer fails again from electron-updater's cache, so background checks
+        // ask GitHub for a newer release instead; transient failures retry below.
+        const lookPastRejectedBuild =
+            !userInitiated && this.getVerificationFailure() === "rejected";
+        if (this.updateAvailable && !lookPastRejectedBuild) {
             if (mode === "auto" && !this.isDownloadingUpdate) {
                 await this.downloadUpdate();
             } else if (userInitiated) {
@@ -387,7 +527,7 @@ export class Updater {
         }
 
         if (strategy === "nsis") {
-            autoUpdater.autoDownload = mode === "auto";
+            this.syncAutoDownload(mode);
             if (
                 mode === "auto" &&
                 this.updateAvailable &&
@@ -430,6 +570,7 @@ export class Updater {
             shouldPromptForUpdate,
             isChecking: this.isCheckingForUpdates,
             isDownloading: this.isDownloadingUpdate,
+            verificationFailure: this.getVerificationFailure(),
         };
     }
 
@@ -772,6 +913,17 @@ function parseVersionParts(version: string): number[] {
         .split(/[.+-]/)
         .map((part) => Number.parseInt(part, 10))
         .map((part) => (Number.isFinite(part) ? part : 0));
+}
+
+function isTransientVerificationFailure(error: unknown, bundleStatus: number | undefined) {
+    if (bundleStatus !== undefined) {
+        return bundleStatus >= 500 || bundleStatus === 429;
+    }
+    return (
+        error instanceof SigstoreTrustUnavailableError ||
+        error instanceof TimeoutError ||
+        isNetworkError(error)
+    );
 }
 
 function isMissingUpdateMetadataError(error: unknown): boolean {

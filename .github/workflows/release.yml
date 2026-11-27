@@ -16,6 +16,14 @@ jobs:
             should_release: ${{ steps.version.outputs.should_release }}
             version: ${{ steps.version.outputs.version }}
         steps:
+            # The in-app updater only trusts provenance signed by this workflow on main.
+            - name: Require the main branch
+              if: github.ref != 'refs/heads/main'
+              shell: bash
+              run: |
+                  echo "Releases may only run from main; got '${GITHUB_REF}'."
+                  exit 1
+
             - name: Checkout
               uses: actions/checkout@v4
               with:
@@ -56,6 +64,10 @@ jobs:
         needs: version
         if: needs.version.outputs.should_release == 'true'
         runs-on: ${{ matrix.os }}
+        permissions:
+            contents: read
+            id-token: write
+            attestations: write
 
         strategy:
             fail-fast: false
@@ -111,6 +123,43 @@ jobs:
                   echo "--- latest.yml ---"
                   cat dist/latest.yml
 
+            # Artifact names carry the version, so the attested subject names also bind each
+            # binary to this release and an older attested build cannot pass as a newer one.
+            - name: Attest Windows build provenance
+              id: attest-windows
+              if: runner.os == 'Windows'
+              uses: actions/attest@v4
+              with:
+                  subject-path: |
+                      dist/*-setup.exe
+                      dist/*-portable.exe
+
+            - name: Attest macOS build provenance
+              id: attest-mac
+              if: runner.os == 'macOS'
+              uses: actions/attest@v4
+              with:
+                  subject-path: |
+                      dist/*.dmg
+                      dist/*.zip
+
+            # The Windows updater downloads this bundle and installs only an update it attests.
+            - name: Stage Windows attestation bundle
+              if: runner.os == 'Windows'
+              shell: pwsh
+              env:
+                  BUNDLE_PATH: ${{ steps.attest-windows.outputs.bundle-path }}
+                  VERSION: ${{ needs.version.outputs.version }}
+              run: Copy-Item -LiteralPath $env:BUNDLE_PATH -Destination "dist/kiosk-downloader-$env:VERSION-windows.sigstore.json"
+
+            - name: Stage macOS attestation bundle
+              if: runner.os == 'macOS'
+              shell: bash
+              env:
+                  BUNDLE_PATH: ${{ steps.attest-mac.outputs.bundle-path }}
+                  VERSION: ${{ needs.version.outputs.version }}
+              run: cp "$BUNDLE_PATH" "dist/kiosk-downloader-${VERSION}-mac.sigstore.json"
+
             - name: Upload dist artifacts
               uses: actions/upload-artifact@v4
               with:
@@ -121,6 +170,7 @@ jobs:
                       dist/*.zip
                       dist/*.blockmap
                       dist/*.yml
+                      dist/*.sigstore.json
                   if-no-files-found: error
 
     build-extension:
@@ -128,6 +178,10 @@ jobs:
         needs: version
         if: needs.version.outputs.should_release == 'true'
         runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            id-token: write
+            attestations: write
 
         steps:
             - name: Checkout
@@ -174,11 +228,26 @@ jobs:
                   (cd extension/dist && zip -r -X "../../extension-artifacts/kioex-${VERSION}.zip" .)
                   unzip -l "extension-artifacts/kioex-${VERSION}.zip"
 
+            - name: Attest extension build provenance
+              id: attest-extension
+              uses: actions/attest@v4
+              with:
+                  subject-path: extension-artifacts/*.zip
+
+            - name: Stage extension attestation bundle
+              env:
+                  BUNDLE_PATH: ${{ steps.attest-extension.outputs.bundle-path }}
+                  VERSION: ${{ needs.version.outputs.version }}
+              shell: bash
+              run: cp "$BUNDLE_PATH" "extension-artifacts/kioex-${VERSION}.sigstore.json"
+
             - name: Upload extension artifact
               uses: actions/upload-artifact@v4
               with:
                   name: extension
-                  path: extension-artifacts/*.zip
+                  path: |
+                      extension-artifacts/*.zip
+                      extension-artifacts/*.sigstore.json
                   if-no-files-found: error
 
     release:
@@ -212,6 +281,30 @@ jobs:
               with:
                   path: release-artifacts
                   merge-multiple: true
+
+            # Runs before semantic-release so a release whose binaries lack valid provenance is never tagged.
+            - name: Verify build attestations
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  VERSION: ${{ needs.version.outputs.version }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  shopt -s nullglob
+                  test -f "release-artifacts/kiosk-downloader-${VERSION}-setup.exe"
+                  for file in release-artifacts/*.exe release-artifacts/*.dmg release-artifacts/*.zip; do
+                    case "$file" in
+                      */kioex-*.zip) bundle="kioex-${VERSION}" ;;
+                      *.exe) bundle="kiosk-downloader-${VERSION}-windows" ;;
+                      *) bundle="kiosk-downloader-${VERSION}-mac" ;;
+                    esac
+                    gh attestation verify "$file" \
+                      --repo "$GITHUB_REPOSITORY" \
+                      --bundle "release-artifacts/${bundle}.sigstore.json" \
+                      --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+                      --source-ref refs/heads/main \
+                      --deny-self-hosted-runners
+                  done
 
             - name: Publish release
               env:

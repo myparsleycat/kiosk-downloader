@@ -1,4 +1,8 @@
-import type { UpdaterReleaseNotes, UpdaterStatus } from "@shared/updater";
+import type {
+    UpdateVerificationFailure,
+    UpdaterReleaseNotes,
+    UpdaterStatus,
+} from "@shared/updater";
 import { create } from "zustand";
 
 type UpdaterStore = {
@@ -11,6 +15,7 @@ type UpdaterStore = {
     shouldPromptForUpdate: boolean;
     isChecking: boolean;
     isDownloading: boolean;
+    verificationFailure: UpdateVerificationFailure | null;
     appVersion: string | null;
     setShouldPromptForUpdate: (shouldPromptForUpdate: boolean) => void;
     setAppVersion: (appVersion: string | null) => void;
@@ -27,6 +32,7 @@ export const useUpdaterStore = create<UpdaterStore>((set) => ({
     shouldPromptForUpdate: false,
     isChecking: false,
     isDownloading: false,
+    verificationFailure: null,
     appVersion: null,
     setShouldPromptForUpdate: (shouldPromptForUpdate) => set({ shouldPromptForUpdate }),
     setAppVersion: (appVersion) => set({ appVersion }),
@@ -41,5 +47,6 @@ export const useUpdaterStore = create<UpdaterStore>((set) => ({
             shouldPromptForUpdate: status.shouldPromptForUpdate,
             isChecking: status.isChecking,
             isDownloading: status.isDownloading,
+            verificationFailure: status.verificationFailure,
         }),
 }));
