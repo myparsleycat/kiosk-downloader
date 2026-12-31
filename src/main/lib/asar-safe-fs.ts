@@ -83,10 +83,130 @@ export async function pathExists(filePath: string) {
     return (await statOrNull(filePath)) !== null;
 }
 
+const LINK_FALLBACK_CODES = new Set([
+    "EXDEV",
+    "EPERM",
+    "ENOTSUP",
+    "EOPNOTSUPP",
+    "EMLINK",
+    "EINVAL",
+    "ENOSYS",
+]);
+
+export type ExclusiveMoveCleanupError = NodeJS.ErrnoException & {
+    cleanupFailedDest?: string;
+    cleanupError?: string;
+};
+
+/**
+ * Atomically moves `src` to `dest` without overwriting an existing `dest`.
+ * Uses hard-link + unlink on the same filesystem so `dest` existence fails atomically with
+ * `EEXIST`, and falls back to `COPYFILE_EXCL` + unlink across devices or filesystems without
+ * hard-link support. If unlinking `src` fails after `dest` was created, `dest` is cleaned up.
+ */
+export async function moveFileExclusive(src: string, dest: string) {
+    await originalFs.promises.mkdir(path.dirname(dest), { recursive: true });
+    try {
+        await originalFs.promises.link(src, dest);
+    } catch (error) {
+        const code =
+            error && typeof error === "object" && "code" in error && typeof error.code === "string"
+                ? error.code
+                : null;
+        if (!code || !LINK_FALLBACK_CODES.has(code)) {
+            throw error;
+        }
+        try {
+            await originalFs.promises.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
+        } catch (copyError) {
+            if (!hasErrorCode(copyError, "EEXIST")) {
+                await originalFs.promises.unlink(dest).catch(() => undefined);
+            }
+            throw copyError;
+        }
+    }
+
+    try {
+        await originalFs.promises.unlink(src);
+    } catch (unlinkError) {
+        try {
+            await originalFs.promises.unlink(dest);
+        } catch (cleanupError) {
+            const unlinkMessage =
+                unlinkError instanceof Error ? unlinkError.message : String(unlinkError);
+            const cleanupMessage =
+                cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+            const wrapped = new Error(
+                `${unlinkMessage} (cleanup failed for ${dest}: ${cleanupMessage})`,
+                { cause: unlinkError },
+            ) as ExclusiveMoveCleanupError;
+            wrapped.cleanupFailedDest = dest;
+            wrapped.cleanupError = cleanupMessage;
+            throw wrapped;
+        }
+        throw unlinkError;
+    }
+}
+
 /**
  * Recursively removes a directory that may hold `*.asar` files. Patched fs walks into a valid
  * archive as if it were a directory, so removal would fail with ENOTEMPTY and leave it behind.
  */
 export async function removeTree(dirPath: string) {
     await originalFs.promises.rm(dirPath, { recursive: true, force: true });
+}
+
+/** Lists every file under `dirPath` without traversing into `.asar` archives or symlinks. */
+export async function listFilesRecursive(dirPath: string): Promise<string[]> {
+    const files: string[] = [];
+    const stack = [dirPath];
+    while (stack.length > 0) {
+        const current = stack.pop()!;
+        let entries: fs.Dirent[];
+        try {
+            entries = await originalFs.promises.readdir(current, { withFileTypes: true });
+        } catch (error) {
+            if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) {
+                continue;
+            }
+            throw error;
+        }
+        for (const entry of entries) {
+            const fullPath = path.join(current, entry.name);
+            if (entry.isDirectory()) {
+                stack.push(fullPath);
+            } else if (entry.isFile() || entry.isSymbolicLink()) {
+                files.push(fullPath);
+            }
+        }
+    }
+    return files;
+}
+
+/** Removes empty directories walking upward from `startDir`, stopping before `stopAtDir`. */
+export async function removeEmptyParentDirs(startDir: string, stopAtDir: string) {
+    const stop = path.resolve(stopAtDir);
+    let current = path.resolve(startDir);
+    while (true) {
+        const rel = path.relative(stop, current);
+        if (
+            !rel ||
+            rel === ".." ||
+            rel.startsWith(`..${path.sep}`) ||
+            rel.startsWith("../") ||
+            path.isAbsolute(rel)
+        ) {
+            break;
+        }
+        try {
+            await originalFs.promises.rmdir(current);
+        } catch {
+            break;
+        }
+        const parent = path.dirname(current);
+        if (parent === current) {
+            break;
+        }
+        current = parent;
+    }
 }

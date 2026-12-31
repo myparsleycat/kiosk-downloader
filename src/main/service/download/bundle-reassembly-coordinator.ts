@@ -4,7 +4,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-import { moveFileOverwrite, statOrNull, writeEmptyFile } from "@main/lib/asar-safe-fs";
+import { moveFileOverwrite, pathExists, statOrNull, writeEmptyFile } from "@main/lib/asar-safe-fs";
 import fse from "fs-extra";
 
 import type { KioskDownloader } from "../..";
@@ -98,7 +98,10 @@ export class BundleReassemblyCoordinator {
     private flushLock: Promise<unknown> = Promise.resolve();
     private tornDown = false;
     private multiPieceProgressHydrated = false;
+    private packProgressHydrated = false;
     private readonly asciiFilenames: boolean;
+    private readonly restoreMode: boolean;
+    private readonly completedPieces: ReadonlySet<string> | null;
 
     public constructor(
         private readonly kd: KioskDownloader,
@@ -110,8 +113,11 @@ export class BundleReassemblyCoordinator {
             sourceIndex: number;
             remoteFileId: string;
         }) => string | null,
+        options?: { restore?: boolean; completedPieces?: ReadonlySet<string> },
     ) {
         this.asciiFilenames = collections[0]?.asciiFilenames === 1;
+        this.restoreMode = Boolean(options?.restore);
+        this.completedPieces = options?.completedPieces ?? null;
 
         for (const collection of collections) {
             this.collectionIdToSourceIndex.set(collection.id, collection.ordinal);
@@ -286,6 +292,7 @@ export class BundleReassemblyCoordinator {
             const published: string[] = [];
 
             await this.hydrateMultiPieceProgress();
+            await this.hydratePackProgress();
 
             for (const pack of this.packFiles.values()) {
                 if (!pack.published) continue;
@@ -496,9 +503,39 @@ export class BundleReassemblyCoordinator {
         }
     }
 
+    private async hydratePackProgress(): Promise<void> {
+        if (this.packProgressHydrated) return;
+        this.packProgressHydrated = true;
+        if (!this.restoreMode) return;
+        for (const pack of this.packFiles.values()) {
+            const packKey = `${pack.sourceIndex}:${pack.remoteId}`;
+            // Only hydrate packs whose download actually completed; an undownloaded pack also has
+            // no file on disk yet and must stay queued for extraction.
+            if (this.completedPieces ? !this.completedPieces.has(packKey) : !pack.published) {
+                continue;
+            }
+            // If the pack piece is still on disk, extract and verify from it instead of trusting
+            // any pre-existing file at the final path.
+            if (await pathExists(pack.filePath)) continue;
+            for (const entry of pack.entries) {
+                if (entry.published) continue;
+                const finalStat = await statOrNull(entry.finalPath);
+                if (!finalStat || !finalStat.isFile() || finalStat.size !== entry.length) continue;
+                if (entry.sha256) {
+                    const hash = createHash("sha256");
+                    await updateHashFromRange(hash, entry.finalPath, 0, entry.length);
+                    if (hash.digest("hex") !== entry.sha256) continue;
+                }
+                entry.published = true;
+            }
+            if (pack.entries.length > 0 && pack.entries.every((entry) => entry.published)) {
+                pack.published = true;
+            }
+        }
+    }
+
     private async loadMultiPieceProgress(state: MultiPieceState): Promise<void> {
-        const finalStat = await statOrNull(state.finalPath);
-        if (finalStat && finalStat.size === state.size) {
+        if (this.restoreMode && (await this.isVerifiedPublishedMultiPiece(state))) {
             state.published = true;
             state.nextIndex = state.pieces.length;
             state.assembledBytes = state.size;
@@ -559,6 +596,52 @@ export class BundleReassemblyCoordinator {
 
         state.nextIndex = progress.nextIndex;
         state.assembledBytes = progress.assembledBytes;
+    }
+
+    private async isVerifiedPublishedMultiPiece(state: MultiPieceState): Promise<boolean> {
+        if (this.completedPieces) {
+            const allCompleted = state.pieces.every((piece) =>
+                this.completedPieces!.has(`${piece.sourceIndex}:${piece.remoteFileId}`),
+            );
+            if (!allCompleted) {
+                return false;
+            }
+        } else if (!state.sha256) {
+            const allReady = state.pieces.every((_, index) => state.ready.has(index));
+            if (!allReady) {
+                return false;
+            }
+        }
+        const finalStat = await statOrNull(state.finalPath);
+        if (!finalStat || !finalStat.isFile() || finalStat.size !== state.size) {
+            return false;
+        }
+        if (state.sha256) {
+            const hash = createHash("sha256");
+            await updateHashFromRange(hash, state.finalPath, 0, state.size);
+            return hash.digest("hex") === state.sha256;
+        }
+        // Without a manifest hash, only trust an existing file at finalPath when no partial
+        // assembly file remains and at least one source piece has already been consumed.
+        if (await pathExists(state.partPath)) {
+            return false;
+        }
+        return !(await this.areAllPiecesPresent(state));
+    }
+
+    private async areAllPiecesPresent(state: MultiPieceState): Promise<boolean> {
+        for (const piece of state.pieces) {
+            const filePath = this.resolvePieceFilePath({
+                sourceIndex: piece.sourceIndex,
+                remoteFileId: piece.remoteFileId,
+            });
+            if (!filePath) return false;
+            const stat = await statOrNull(filePath);
+            if (!stat || !stat.isFile() || piece.sourceOffset + piece.length > stat.size) {
+                return false;
+            }
+        }
+        return state.pieces.length > 0;
     }
 
     private async persistMultiPieceProgress(state: MultiPieceState): Promise<void> {

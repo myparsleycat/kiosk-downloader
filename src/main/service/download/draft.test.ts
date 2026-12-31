@@ -36,6 +36,8 @@ type DownloadServiceInternals = {
     preparedDrafts: Map<string, { id: string; loaded: LoadedCollection }>;
     repository: {
         insertDownload: ReturnType<typeof vi.fn>;
+        listBundles: ReturnType<typeof vi.fn>;
+        listStandaloneCollectionSavePaths: ReturnType<typeof vi.fn>;
         listUnfinishedFileTargets: ReturnType<typeof vi.fn>;
     };
     scheduler: {
@@ -203,6 +205,8 @@ describe("DownloadService prepared draft", () => {
                 const prepared = await service.prepare({ url: "https://example.com/file" });
                 if (prepared.status !== "ready") throw new Error("Expected a prepared draft");
                 const state = internals(service);
+                state.repository.listBundles = vi.fn(() => []);
+                state.repository.listStandaloneCollectionSavePaths = vi.fn(() => []);
                 state.repository.listUnfinishedFileTargets = vi.fn(() =>
                     onDisk ? [] : [{ savePath, path: existing, asciiFilenames: 0 }],
                 );

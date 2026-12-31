@@ -304,7 +304,18 @@ function isSelectedArchiveOrFile(filePath: string, selectedPaths: Set<string>, t
     return selectedPaths.has(normalized);
 }
 
-function isUnderFolderPath(filePath: string, folderPath: string) {
+export function listSelectedDownloadPaths(
+    tree: DirNode,
+    rawSelectedPaths: readonly string[],
+    zipPasswords?: Record<string, string>,
+) {
+    const selectedPaths = new Set(rawSelectedPaths.map((entry) => normalizePath(entry)));
+    return flattenDownloadTree(tree, selectedPaths, zipPasswords)
+        .filter((file) => file.selected ?? isSelectedArchiveOrFile(file.path, selectedPaths, tree))
+        .map((file) => file.path);
+}
+
+export function isUnderFolderPath(filePath: string, folderPath: string) {
     const file = normalizePath(filePath);
     const folder = normalizePath(folderPath);
     if (!folder) {
@@ -315,8 +326,17 @@ function isUnderFolderPath(filePath: string, folderPath: string) {
 
 export class DownloadRepository {
     private readonly treeCache = new ParsedTreeCache();
+    private pathOwnershipVersion = 0;
 
     public constructor(private readonly kd: KioskDownloader) {}
+
+    public getPathOwnershipVersion() {
+        return this.pathOwnershipVersion;
+    }
+
+    private bumpPathOwnershipVersion() {
+        this.pathOwnershipVersion += 1;
+    }
 
     public syncExpiredCollections() {
         const collections = this.kd.lib.db.all<Pick<DownloadCollectionRow, "id" | "expires">>(
@@ -416,6 +436,7 @@ export class DownloadRepository {
                    AND "status" != 'completed'`,
             );
         });
+        this.bumpPathOwnershipVersion();
     }
 
     public insertDownload(record: CreateDownloadRecord) {
@@ -502,6 +523,7 @@ export class DownloadRepository {
                 );
             }
         });
+        this.bumpPathOwnershipVersion();
 
         return collectionId;
     }
@@ -624,6 +646,7 @@ export class DownloadRepository {
                 );
             }
         });
+        this.bumpPathOwnershipVersion();
 
         return collectionId;
     }
@@ -680,6 +703,7 @@ export class DownloadRepository {
                 timestamp,
             ],
         );
+        this.bumpPathOwnershipVersion();
     }
 
     public listBundles() {
@@ -858,11 +882,13 @@ export class DownloadRepository {
             `UPDATE "download_bundle" SET "status" = ?, "updated_at" = ?, "error" = ? WHERE "id" = ?`,
             [status, nowIso(), error ?? null, bundleId],
         );
+        this.bumpPathOwnershipVersion();
     }
 
     public deleteBundle(bundleId: string) {
         this.kd.lib.db.run(`DELETE FROM "download_bundle" WHERE "id" = ?`, [bundleId]);
         this.treeCache.delete(bundleId);
+        this.bumpPathOwnershipVersion();
     }
 
     public getCollection(collectionId: string) {
@@ -1129,6 +1155,7 @@ export class DownloadRepository {
              WHERE "id" = ?`,
             [status, nowIso(), error ?? null, fileId],
         );
+        this.bumpPathOwnershipVersion();
     }
 
     public setFilePausedByUser(fileId: string, paused: boolean) {
@@ -1419,6 +1446,7 @@ export class DownloadRepository {
              WHERE "id" = ?`,
             [timestamp, fileId],
         );
+        this.bumpPathOwnershipVersion();
     }
 
     public includeFolder(collectionId: string, folderPath: string) {
@@ -1448,6 +1476,7 @@ export class DownloadRepository {
                 );
             }
         });
+        this.bumpPathOwnershipVersion();
 
         return files.map((file) => file.id);
     }
@@ -1581,13 +1610,83 @@ export class DownloadRepository {
 
     /** Save targets of every file not finalized yet, for picking collision-free names. */
     public listUnfinishedFileTargets() {
-        return this.kd.lib.db.all<{ savePath: string; path: string; asciiFilenames: number }>(
-            `SELECT c."save_path" AS "savePath", f."path" AS "path",
+        return this.kd.lib.db.all<{
+            collectionId: string;
+            savePath: string;
+            path: string;
+            asciiFilenames: number;
+        }>(
+            `SELECT c."id" AS "collectionId", c."save_path" AS "savePath", f."path" AS "path",
                     c."ascii_filenames" AS "asciiFilenames"
              FROM "download_file" f
              JOIN "download_collection" c ON c."id" = f."collection_id"
              WHERE f."status" != 'completed'`,
         );
+    }
+
+    /** Save targets of selected unfinished files actively owned by a download. */
+    public listSelectedUnfinishedFileTargets() {
+        return this.kd.lib.db.all<{
+            collectionId: string;
+            savePath: string;
+            path: string;
+            asciiFilenames: number;
+        }>(
+            `SELECT c."id" AS "collectionId", c."save_path" AS "savePath", f."path" AS "path",
+                    c."ascii_filenames" AS "asciiFilenames"
+             FROM "download_file" f
+             JOIN "download_collection" c ON c."id" = f."collection_id"
+             WHERE f."selected" = 1 AND f."status" != 'completed'`,
+        );
+    }
+
+    public listStandaloneCollectionSavePaths() {
+        return this.kd.lib.db.all<{
+            id: string;
+            savePath: string;
+        }>(
+            `SELECT "id" AS "id", "save_path" AS "savePath"
+             FROM "download_collection"
+             WHERE "bundle_id" IS NULL`,
+        );
+    }
+
+    public updateCollectionSavePath(collectionId: string, savePath: string) {
+        this.kd.lib.db.transaction((tx) => {
+            tx.run(
+                `UPDATE "download_collection"
+                 SET "save_path" = ?, "updated_at" = ?
+                 WHERE "id" = ?`,
+                [savePath, nowIso(), collectionId],
+            );
+            this.recomputeCollectionStatus(collectionId);
+        });
+        this.bumpPathOwnershipVersion();
+    }
+
+    public updateBundleSavePaths(
+        bundleId: string,
+        bundleSavePath: string,
+        childSavePaths: Array<{ collectionId: string; savePath: string }>,
+    ) {
+        const timestamp = nowIso();
+        this.kd.lib.db.transaction((tx) => {
+            tx.run(
+                `UPDATE "download_bundle"
+                 SET "save_path" = ?, "updated_at" = ?
+                 WHERE "id" = ?`,
+                [bundleSavePath, timestamp, bundleId],
+            );
+            for (const child of childSavePaths) {
+                tx.run(
+                    `UPDATE "download_collection"
+                     SET "save_path" = ?, "updated_at" = ?
+                     WHERE "id" = ? AND "bundle_id" = ?`,
+                    [child.savePath, timestamp, child.collectionId, bundleId],
+                );
+            }
+        });
+        this.bumpPathOwnershipVersion();
     }
 
     public resetFileProgress(fileId: string) {
@@ -1640,11 +1739,13 @@ export class DownloadRepository {
              WHERE "id" = ? AND "status" != 'completed'`,
             [nowIso(), fileId],
         );
+        this.bumpPathOwnershipVersion();
     }
 
     public deleteCollection(collectionId: string) {
         this.kd.lib.db.run(`DELETE FROM "download_collection" WHERE "id" = ?`, [collectionId]);
         this.treeCache.delete(collectionId);
+        this.bumpPathOwnershipVersion();
     }
 
     public recomputeCollectionStatus(collectionId: string) {

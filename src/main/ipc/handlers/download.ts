@@ -1,4 +1,5 @@
 import type {
+    ChangeSavePathOptions,
     CreateDownloadPayload,
     ListZipEntriesPayload,
     PrepareDownloadPayload,
@@ -39,6 +40,9 @@ export function registerDownloadHandlers(kd: KioskDownloader) {
     );
     rh("download:remove", (id: string) => kd.service.download.remove(id));
     rh("download:openFolder", (id: string) => kd.service.download.openFolder(id));
+    rh("download:changeSavePath", (id: string, savePath: string, options?: ChangeSavePathOptions) =>
+        kd.service.download.changeSavePath(id, savePath, options),
+    );
     rh("download:exportCollection", (id: string) => kd.service.download.exportCollection(id));
     rh("download:importCollection", () => kd.service.download.importCollection());
     rh("download:readShareFile", (payload?: { bytes: Uint8Array }) =>

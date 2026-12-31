@@ -41,10 +41,14 @@ export function DownloadDetail({
   item,
   onRemove,
   removing = false,
+  onChangeSavePath,
+  changingSavePath = false,
 }: {
   item: DownloadItem | null;
   onRemove?: (item: DownloadItem) => void;
   removing?: boolean;
+  onChangeSavePath?: (item: DownloadItem) => void;
+  changingSavePath?: boolean;
 }) {
   const [pendingAction, setPendingAction] = React.useState<string | null>(null);
   const [sortField, setSortField] = React.useState<SortField>("name");
@@ -93,6 +97,7 @@ export function DownloadDetail({
       : null;
 
   const runAction = async (key: string, action: () => Promise<unknown>, success?: string) => {
+    if (changingSavePath) return;
     setPendingAction(key);
     try {
       await action();
@@ -155,6 +160,7 @@ export function DownloadDetail({
               <Button
                 variant="outline"
                 size="sm"
+                disabled={changingSavePath}
                 isLoading={pendingAction === "pause"}
                 onClick={() =>
                   runWithStopConfirmation(transferControl, "collection", () =>
@@ -175,6 +181,7 @@ export function DownloadDetail({
               <Button
                 variant="outline"
                 size="sm"
+                disabled={changingSavePath}
                 isLoading={pendingAction === "resume"}
                 onClick={() =>
                   runAction(
@@ -200,6 +207,7 @@ export function DownloadDetail({
             <Button
               variant="outline"
               size="sm"
+              disabled={changingSavePath}
               isLoading={pendingAction === "folder"}
               onClick={() =>
                 runAction("folder", () => window.api.invoke("download:openFolder", item.id))
@@ -214,6 +222,7 @@ export function DownloadDetail({
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={changingSavePath}
                   isLoading={pendingAction === "export"}
                   onClick={() =>
                     runAction("export", async () => {
@@ -232,7 +241,7 @@ export function DownloadDetail({
               variant="ghost"
               size="icon-sm"
               isLoading={removing}
-              disabled={removing || !onRemove}
+              disabled={removing || changingSavePath || !onRemove}
               onClick={() => onRemove?.(item)}
             >
               <Trash2Icon className="size-3.5" />
@@ -323,10 +332,22 @@ export function DownloadDetail({
         </div>
       </ScrollArea>
 
-      <div className="border-t p-3">
+      <div className="border-t px-3 py-2">
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <FolderOpenIcon className="size-3.5" />
-          <span className={cn("truncate font-mono")}>{item.savePath}</span>
+          <FolderOpenIcon className="size-3.5 shrink-0" />
+          <span className={cn("min-w-0 flex-1 truncate font-mono")} title={item.savePath}>
+            {item.savePath}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            className="shrink-0"
+            disabled={removing || pendingAction !== null || !onChangeSavePath}
+            isLoading={changingSavePath}
+            onClick={() => onChangeSavePath?.(item)}
+          >
+            변경
+          </Button>
         </div>
       </div>
       {stopDialog}
