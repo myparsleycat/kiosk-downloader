@@ -100,13 +100,14 @@ import {
     isDirectTargetFileConflict,
     isSameOrInside,
     isSamePath,
-    isSourceProtectedByOther,
     normalizeComparablePath,
+    planRelocationMove,
     resolveClaimDirectory,
     validateTargetDirectory,
+    verifyRestoredFiles,
     type DirectTargetConflict,
     type NormalizedPathClaim,
-    type RelocationMove,
+    type RelocationPlan,
 } from "./relocate";
 import {
     DownloadRepository,
@@ -173,6 +174,12 @@ type StoredExtendedManifest = {
     }>;
 };
 
+type PendingRelocation = {
+    plan: RelocationPlan;
+    message: string;
+    busy: boolean;
+};
+
 export class DownloadService {
     private readonly api: KioApiClient;
     private readonly transferApi: TransferItApiClient;
@@ -195,6 +202,7 @@ export class DownloadService {
     private readonly relocatingIds = new Set<string>();
     private readonly relocationEventSuppressedIds = new Set<string>();
     private readonly relocationPaths = new RelocationPathRegistry();
+    private readonly pendingRelocations = new Map<string, PendingRelocation>();
     private unsubscribeRequestPoolUsage?: () => void;
     private readonly publisher = new TransferItemPublisher<DownloadItem>((change) =>
         this.kd.ipc.sendToMainWindow("download:changed", change),
@@ -244,18 +252,27 @@ export class DownloadService {
     public registerStartupTasks() {
         this.kd.service.startupCleanup.register({
             name: "orphan-part-files",
-            run: () => this.cleanupOrphanPartFiles(),
+            run: async () => {
+                await this.restorePendingRelocations();
+                await this.cleanupOrphanPartFiles();
+            },
         });
     }
 
     public async restoreStartupState() {
+        await this.restorePendingRelocations();
         const mode = await this.kd.setting.get("transfer.startupResumeMode");
         this.repository.restoreStartupState(mode);
         await this.resetNonResumableStartupState();
         this.repository.syncExpiredCollections();
         await this.emitUpdate();
         for (const bundle of this.repository.listBundles()) {
-            if (bundle.error?.startsWith(RELOCATION_RECOVERY_REQUIRED)) continue;
+            if (
+                this.pendingRelocations.has(bundle.id) ||
+                bundle.error?.startsWith(RELOCATION_RECOVERY_REQUIRED)
+            ) {
+                continue;
+            }
             const collections = this.repository.listBundleCollections(bundle.id);
             if (
                 bundle.status !== "completed" &&
@@ -287,6 +304,7 @@ export class DownloadService {
             const provider = item.collection.provider;
             if (
                 (provider !== "workupload" && provider !== "direct") ||
+                this.pendingRelocations.has(item.id) ||
                 item.error?.startsWith(RELOCATION_RECOVERY_REQUIRED)
             ) {
                 continue;
@@ -1400,6 +1418,14 @@ export class DownloadService {
             "DownloadService:resumeCollection",
             { action: "resume", collectionId, force: Boolean(options.force) },
             async () => {
+                const pending = this.pendingRelocations.get(collectionId);
+                if (options.force && pending) {
+                    const status = await this.retryRelocationRecovery(collectionId, pending);
+                    if (status === "completed") {
+                        await this.emitUpdate(collectionId);
+                        return;
+                    }
+                }
                 this.assertNotRelocating(collectionId);
                 const bundle = this.repository.getBundle(collectionId);
                 if (bundle) {
@@ -1751,26 +1777,20 @@ export class DownloadService {
                 logContext.rollbackState = error.rollbackState;
                 logContext.movedCount = error.movedCount;
                 logContext.rollbackErrors = error.rollbackErrors;
-                if (error.rollbackState === "partial-rollback") {
-                    const message = `${RELOCATION_RECOVERY_REQUIRED} 원래 폴더(${currentSavePath})와 새 폴더(${path.resolve(nextSavePath.trim())})를 확인하고 파일을 복구한 뒤 다시 시도하세요.`;
-                    try {
-                        this.repository.markRelocationRecoveryRequired(id, message);
-                        for (const collectionId of lockIds) {
-                            if (collectionId !== bundle?.id) {
-                                this.scheduler.resumeSuspendedCollection(collectionId, false);
-                            }
-                        }
-                        await this.emitUpdate(id);
-                        await this.kd.service.transfer.refreshPowerSaveBlock();
-                    } catch (recoveryError) {
-                        error.message = `${message} (${error.message})`;
-                        logCaughtError(
-                            this.kd.logger,
-                            "DownloadService:changeSavePath",
-                            { ...logContext, stage: "mark-recovery-required" },
-                            recoveryError,
-                        );
-                    }
+            }
+            const pending = this.pendingRelocations.get(id);
+            if (pending) {
+                if (error instanceof Error) error.message = `${pending.message} (${error.message})`;
+                try {
+                    await this.emitUpdate(id);
+                    await this.kd.service.transfer.refreshPowerSaveBlock();
+                } catch (notificationError) {
+                    logCaughtError(
+                        this.kd.logger,
+                        "DownloadService:changeSavePath",
+                        { ...logContext, stage: "publish-recovery" },
+                        notificationError,
+                    );
                 }
             }
             if (
@@ -1780,10 +1800,11 @@ export class DownloadService {
             }
             throw error;
         } finally {
-            this.relocationPaths.release(id);
-            for (const lockId of lockIds) {
-                this.relocationEventSuppressedIds.delete(lockId);
-                this.relocatingIds.delete(lockId);
+            const pending = this.pendingRelocations.get(id);
+            if (pending) {
+                pending.busy = false;
+            } else {
+                this.releaseRelocation(id, lockIds);
             }
             if (collection?.provider === "mega") {
                 await this.scheduleMegaQuotaResume().catch((error: unknown) => {
@@ -1800,7 +1821,116 @@ export class DownloadService {
 
     private assertNotRelocating(id: string) {
         if (this.relocatingIds.has(id)) {
-            throw new Error("저장 경로를 변경하는 중입니다. 완료된 후 다시 시도하세요.");
+            throw new Error(
+                this.pendingRelocations.get(id)?.message ??
+                    "저장 경로를 변경하는 중입니다. 완료된 후 다시 시도하세요.",
+            );
+        }
+    }
+
+    private releaseRelocation(id: string, lockIds: string[]) {
+        this.relocationPaths.release(id);
+        for (const lockId of lockIds) {
+            this.relocationEventSuppressedIds.delete(lockId);
+            this.relocatingIds.delete(lockId);
+        }
+    }
+
+    private async moveDownloadFiles(id: string, plan: RelocationPlan, onCommit: () => void) {
+        // Record both locations before changing disk. The save-path transaction clears the plan.
+        if (plan.moves.length) await this.repository.saveRelocationPlan(id, plan);
+        try {
+            return await executeRelocationMoves({ ...plan, onCommit });
+        } catch (error) {
+            if (RelocationMoveError.isPartialRollback(error)) {
+                this.requireRelocationRecovery(id, plan);
+            } else if (plan.moves.length) {
+                try {
+                    this.repository.clearRelocationPlan(id);
+                } catch (cleanupError) {
+                    logCaughtError(
+                        this.kd.logger,
+                        "DownloadService:changeSavePath",
+                        { collectionId: id, stage: "clear-relocation-plan" },
+                        cleanupError,
+                    );
+                    this.requireRelocationRecovery(id, plan);
+                }
+            }
+            throw error;
+        }
+    }
+
+    private requireRelocationRecovery(id: string, plan: RelocationPlan) {
+        const message = `${RELOCATION_RECOVERY_REQUIRED} 새 폴더(${plan.destBasePath})로 이동한 파일을 원래 폴더(${plan.oldSavePath})로 복구한 뒤 다시 시도하세요. 같은 이름의 파일은 덮어쓰지 말고 별도로 보관하세요.`;
+        const pending = { plan, message, busy: true };
+        this.pendingRelocations.set(id, pending);
+        try {
+            this.repository.markRelocationRecoveryRequired(id, message);
+        } catch (error) {
+            logCaughtError(
+                this.kd.logger,
+                "DownloadService:changeSavePath",
+                {
+                    collectionId: id,
+                    stage: "mark-recovery-required",
+                    oldSavePath: plan.oldSavePath,
+                    nextSavePath: plan.destBasePath,
+                },
+                error,
+            );
+        }
+        return pending;
+    }
+
+    private async restorePendingRelocations() {
+        for (const { id, plan } of await this.repository.listRelocationPlans()) {
+            if (this.relocatingIds.has(id)) continue;
+            const bundle = this.repository.getBundle(id);
+            const collectionIds = bundle
+                ? this.repository.listBundleCollections(id).map((child) => child.id)
+                : [id];
+            const savePaths = [plan.oldSavePath, plan.destBasePath];
+            this.relocationPaths.restore(id, {
+                savePaths,
+                files: plan.moves.flatMap((move) => [move.src, move.dest]),
+                exclusiveDirs: bundle
+                    ? savePaths.map((dir) => path.join(dir, getBundleTempDirName(id)))
+                    : [],
+            });
+            for (const lockId of [id, ...collectionIds]) {
+                this.relocatingIds.add(lockId);
+                this.relocationEventSuppressedIds.add(lockId);
+            }
+            const pending = this.requireRelocationRecovery(id, plan);
+            try {
+                for (const collectionId of collectionIds) {
+                    await this.scheduler.suspendCollection(collectionId);
+                }
+            } finally {
+                pending.busy = false;
+            }
+        }
+    }
+
+    private async retryRelocationRecovery(id: string, pending: PendingRelocation) {
+        if (pending.busy) throw new Error(pending.message);
+        pending.busy = true;
+        try {
+            this.repository.markRelocationRecoveryRequired(id, pending.message);
+            await verifyRestoredFiles(pending.plan);
+            const collectionIds = this.repository.getBundle(id)
+                ? this.repository.listBundleCollections(id).map((child) => child.id)
+                : [id];
+            const status = this.repository.finishRelocationRecovery(id);
+            this.pendingRelocations.delete(id);
+            this.releaseRelocation(id, [id, ...collectionIds]);
+            for (const collectionId of collectionIds) {
+                this.scheduler.resumeSuspendedCollection(collectionId, false);
+            }
+            return status;
+        } finally {
+            pending.busy = false;
         }
     }
 
@@ -1884,20 +2014,19 @@ export class DownloadService {
                 { savePaths: [resolvedOld], files: sources },
             );
 
-            const moves: RelocationMove[] = [];
+            const moves: RelocationPlan["moves"] = [];
             const futureTargets: string[] = [];
 
             for (const { file, oldFinal, newFinal } of plannedEntries) {
                 if (file.status === "completed") {
-                    if (await pathExists(oldFinal)) {
-                        if (isSourceProtectedByOther(oldFinal, otherPersisted)) {
-                            const label =
-                                path.relative(resolvedOld, oldFinal) || path.basename(oldFinal);
-                            throw new Error(
-                                `다른 다운로드가 사용 중인 파일은 이동할 수 없습니다: ${label}`,
-                            );
-                        }
-                        moves.push({ src: oldFinal, dest: newFinal });
+                    const move = await planRelocationMove(
+                        oldFinal,
+                        newFinal,
+                        resolvedOld,
+                        otherPersisted,
+                    );
+                    if (move) {
+                        moves.push(move);
                         futureTargets.push(newFinal);
                     }
                     continue;
@@ -1908,14 +2037,9 @@ export class DownloadService {
                 for (let index = 0; index < oldArtifacts.length; index += 1) {
                     const src = oldArtifacts[index]!;
                     const dest = newArtifacts[index]!;
-                    if (await pathExists(src)) {
-                        if (isSourceProtectedByOther(src, otherPersisted)) {
-                            const label = path.relative(resolvedOld, src) || path.basename(src);
-                            throw new Error(
-                                `다른 다운로드가 사용 중인 파일은 이동할 수 없습니다: ${label}`,
-                            );
-                        }
-                        moves.push({ src, dest });
+                    const move = await planRelocationMove(src, dest, resolvedOld, otherPersisted);
+                    if (move) {
+                        moves.push(move);
                         futureTargets.push(dest);
                     }
                 }
@@ -1931,18 +2055,17 @@ export class DownloadService {
 
             logContext.stage = "move-files";
             await fse.ensureDir(resolvedNext);
-            const { movedCount } = await executeRelocationMoves({
-                moves,
-                oldSavePath: resolvedOld,
-                destBasePath: resolvedNext,
-                onCommit: () => {
+            const { movedCount } = await this.moveDownloadFiles(
+                collection.id,
+                { moves, oldSavePath: resolvedOld, destBasePath: resolvedNext },
+                () => {
                     logContext.stage = "update-db";
                     this.repository.updateCollectionSavePath(collection.id, resolvedNext);
                 },
-            });
+            );
             logContext.movedCount = movedCount;
         } catch (error) {
-            if (!RelocationMoveError.isPartialRollback(error)) {
+            if (!this.pendingRelocations.has(collection.id)) {
                 resume();
                 try {
                     this.repository.recomputeCollectionStatus(collection.id);
@@ -2103,22 +2226,16 @@ export class DownloadService {
                 throw new Error(`선택한 폴더에 임시 작업 폴더가 이미 존재합니다: ${tempDirName}`);
             }
 
-            const moves: RelocationMove[] = [];
+            const moves: RelocationPlan["moves"] = [];
             const futureTargets: string[] = [];
             const addedSrcKeys = new Set<string>();
             const addMoveIfExists = async (src: string, dest: string) => {
                 const key = normalizeComparablePath(src);
-                if (addedSrcKeys.has(key) || !(await pathExists(src))) {
-                    return;
-                }
-                if (isSourceProtectedByOther(src, otherPersisted)) {
-                    const label = path.relative(resolvedOld, src) || path.basename(src);
-                    throw new Error(
-                        `다른 다운로드가 사용 중인 파일은 이동할 수 없습니다: ${label}`,
-                    );
-                }
+                if (addedSrcKeys.has(key)) return;
+                const move = await planRelocationMove(src, dest, resolvedOld, otherPersisted);
+                if (!move) return;
                 addedSrcKeys.add(key);
-                moves.push({ src, dest });
+                moves.push(move);
                 futureTargets.push(dest);
             };
 
@@ -2246,15 +2363,14 @@ export class DownloadService {
                 collectionId: child.id,
                 savePath: path.join(resolvedNext, tempDirName, String(child.ordinal)),
             }));
-            const { movedCount } = await executeRelocationMoves({
-                moves,
-                oldSavePath: resolvedOld,
-                destBasePath: resolvedNext,
-                onCommit: () => {
+            const { movedCount } = await this.moveDownloadFiles(
+                bundle.id,
+                { moves, oldSavePath: resolvedOld, destBasePath: resolvedNext },
+                () => {
                     logContext.stage = "update-db";
                     this.repository.updateBundleSavePaths(bundle.id, resolvedNext, childSavePaths);
                 },
-            });
+            );
             logContext.movedCount = movedCount;
 
             if (
@@ -2264,7 +2380,7 @@ export class DownloadService {
                 await removeTree(oldTempRoot).catch(() => undefined);
             }
         } catch (error) {
-            if (eventsSuppressed && !RelocationMoveError.isPartialRollback(error)) {
+            if (eventsSuppressed && !this.pendingRelocations.has(bundle.id)) {
                 try {
                     await this.resumeBundleAfterRelocation(
                         bundle.id,
@@ -2416,7 +2532,7 @@ export class DownloadService {
             }
         }
 
-        return createNormalizedPathClaim({ savePaths, files, exclusiveDirs });
+        return createNormalizedPathClaim({ savePaths, files, exclusiveDirs }, "persisted");
     }
 
     /**
@@ -2668,6 +2784,12 @@ export class DownloadService {
         // collections), so only remove exact paths derived from finished files, and never one
         // that an unfinished file in any collection still writes to.
         const activePartPaths = new Set<string>();
+        for (const { plan } of this.pendingRelocations.values()) {
+            for (const move of plan.moves) {
+                activePartPaths.add(move.src);
+                activePartPaths.add(move.dest);
+            }
+        }
         const candidates: Array<{ collectionId: string; fileId: string; target: string }> = [];
         for (const collection of collections) {
             for (const file of this.repository.listFiles(collection.id)) {
@@ -2737,6 +2859,8 @@ export class DownloadService {
     }
 
     private enrichItem(item: DownloadItem, options: { sampleSpeeds?: boolean } = {}): DownloadItem {
+        const pending = this.pendingRelocations.get(item.id);
+        if (pending) return { ...item, status: "error", error: pending.message };
         const isBundle = item.collection.provider === "extended";
         const subCollectionIds = isBundle
             ? this.repository.listBundleCollections(item.id).map((c) => c.id)

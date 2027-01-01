@@ -21,6 +21,12 @@ export type RelocationMove = {
     dest: string;
 };
 
+export type RelocationPlan = {
+    oldSavePath: string;
+    destBasePath: string;
+    moves: Array<RelocationMove & { size: number; mtimeMs: number }>;
+};
+
 export type RollbackState = "none" | "rolled-back" | "partial-rollback";
 
 export class RelocationMoveError extends Error {
@@ -56,7 +62,11 @@ export function normalizeComparablePath(targetPath: string) {
 
 // Claims are checked and published synchronously. Resolve each distinct directory once per
 // snapshot, including the existing prefix of paths that will be created during the move.
-export function resolveClaimDirectory(directory: string, cache?: Map<string, string>): string {
+export function resolveClaimDirectory(
+    directory: string,
+    cache?: Map<string, string>,
+    unresolved?: Set<string>,
+): string {
     const resolved = path.resolve(directory);
     const cached = cache?.get(resolved);
     if (cached) return cached;
@@ -65,20 +75,38 @@ export function resolveClaimDirectory(directory: string, cache?: Map<string, str
         canonical = originalFs.realpathSync.native(resolved);
     } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+        const inaccessible = code !== "ENOENT" && code !== "ENOTDIR";
+        if (inaccessible && (!unresolved || !code || code.startsWith("ERR_"))) throw error;
         const parent = path.dirname(resolved);
         canonical =
             parent === resolved
                 ? resolved
-                : path.join(resolveClaimDirectory(parent, cache), path.basename(resolved));
+                : path.join(
+                      resolveClaimDirectory(parent, cache, unresolved),
+                      path.basename(resolved),
+                  );
+        if (inaccessible && unresolved) {
+            unresolved.add(toComparableResolvedKey(resolved));
+            unresolved.add(toComparableResolvedKey(canonical));
+            // The component-wise resolver can still identify a junction when native lookup fails.
+            try {
+                canonical = originalFs.realpathSync(resolved);
+                unresolved.add(toComparableResolvedKey(canonical));
+            } catch (lookupError) {
+                if (!(lookupError as NodeJS.ErrnoException).code) throw lookupError;
+            }
+        }
     }
     cache?.set(resolved, canonical);
     return canonical;
 }
 
-function resolveClaimFile(file: string, cache?: Map<string, string>) {
+function resolveClaimFile(file: string, cache?: Map<string, string>, unresolved?: Set<string>) {
     const resolved = path.resolve(file);
-    return path.join(resolveClaimDirectory(path.dirname(resolved), cache), path.basename(resolved));
+    return path.join(
+        resolveClaimDirectory(path.dirname(resolved), cache, unresolved),
+        path.basename(resolved),
+    );
 }
 
 export function isSamePath(left: string, right: string) {
@@ -114,6 +142,7 @@ export type NormalizedPathClaim = {
     exclusiveDirs: Map<string, string>;
     exclusiveDirAncestors: Map<string, string>;
     directories: Map<string, string>;
+    unresolvedDirs: Set<string>;
 };
 
 export type DirectTargetConflict =
@@ -123,6 +152,7 @@ export type DirectTargetConflict =
     | "blocked-ancestor-file";
 
 function toComparableResolvedKey(resolvedPath: string) {
+    if (process.platform === "darwin") return resolvedPath.normalize("NFC").toLowerCase();
     return process.platform === "win32" ? resolvedPath.toLowerCase() : resolvedPath;
 }
 
@@ -145,7 +175,10 @@ function addStrictAncestors(resolvedPath: string, ancestors: Map<string, string>
     }
 }
 
-function hasPathAtOrAbove(targetPath: string, targets: ReadonlyMap<string, unknown>) {
+function hasPathAtOrAbove(
+    targetPath: string,
+    targets: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+) {
     if (targets.size === 0) {
         return false;
     }
@@ -168,7 +201,10 @@ function formatConflictLabel(destBasePath: string, targetPath: string) {
         : path.basename(targetPath);
 }
 
-export function createNormalizedPathClaim(input: PathClaimInput = {}): NormalizedPathClaim {
+export function createNormalizedPathClaim(
+    input: PathClaimInput = {},
+    mode: "active" | "persisted" = "active",
+): NormalizedPathClaim {
     const claim: NormalizedPathClaim = {
         savePaths: new Map(),
         savePathAncestors: new Map(),
@@ -177,35 +213,94 @@ export function createNormalizedPathClaim(input: PathClaimInput = {}): Normalize
         exclusiveDirs: new Map(),
         exclusiveDirAncestors: new Map(),
         directories: new Map(),
+        unresolvedDirs: new Set(),
     };
-    addClaimPaths(claim, input);
+    addClaimPaths(claim, input, mode === "persisted" ? claim.unresolvedDirs : undefined);
+    // A best-effort historical prefix must never stand in for a live path lookup.
+    if (claim.unresolvedDirs.size > 0) claim.directories.clear();
     return claim;
 }
 
-function addClaimPaths(claim: NormalizedPathClaim, input: PathClaimInput) {
+function addClaimPaths(
+    claim: NormalizedPathClaim,
+    input: PathClaimInput,
+    unresolved?: Set<string>,
+) {
     for (const savePath of input.savePaths ?? []) {
-        const resolved = resolveClaimDirectory(savePath, claim.directories);
+        const resolved = resolveClaimDirectory(savePath, claim.directories, unresolved);
         claim.savePaths.set(toComparableResolvedKey(resolved), resolved);
         addStrictAncestors(resolved, claim.savePathAncestors);
     }
     for (const file of input.files ?? []) {
-        const resolved = resolveClaimFile(file, claim.directories);
+        const resolved = resolveClaimFile(file, claim.directories, unresolved);
         claim.files.set(toComparableResolvedKey(resolved), resolved);
         addStrictAncestors(resolved, claim.fileAncestors);
     }
     for (const dir of input.exclusiveDirs ?? []) {
-        const resolved = resolveClaimDirectory(dir, claim.directories);
+        const resolved = resolveClaimDirectory(dir, claim.directories, unresolved);
         claim.exclusiveDirs.set(toComparableResolvedKey(resolved), resolved);
         addStrictAncestors(resolved, claim.exclusiveDirAncestors);
     }
 }
 
-export function isSourceProtectedByOther(file: string, other: NormalizedPathClaim) {
-    const resolved = resolveClaimFile(file, other.directories);
-    return (
+const UNRESOLVED_OWNERSHIP =
+    "다른 다운로드의 저장 폴더에 접근할 수 없어 경로가 겹치는지 확인할 수 없습니다.";
+
+function assertResolvedOwnership(candidate: NormalizedPathClaim, other: NormalizedPathClaim) {
+    for (const key of other.unresolvedDirs) {
+        if (
+            candidate.savePaths.has(key) ||
+            candidate.savePathAncestors.has(key) ||
+            candidate.files.has(key) ||
+            candidate.fileAncestors.has(key) ||
+            candidate.exclusiveDirs.has(key) ||
+            candidate.exclusiveDirAncestors.has(key)
+        ) {
+            throw new Error(UNRESOLVED_OWNERSHIP);
+        }
+    }
+}
+
+export async function planRelocationMove(
+    src: string,
+    dest: string,
+    oldSavePath: string,
+    other: NormalizedPathClaim,
+) {
+    const stat = await statOrNull(src);
+    if (!stat) return null;
+    const resolved = resolveClaimFile(src, other.directories);
+    if (
         other.files.has(toComparableResolvedKey(resolved)) ||
+        hasPathAtOrAbove(resolved, other.unresolvedDirs) ||
         hasPathAtOrAbove(resolved, other.exclusiveDirs)
-    );
+    ) {
+        const label = path.relative(oldSavePath, src) || path.basename(src);
+        throw new Error(`다른 다운로드가 사용 중인 파일은 이동할 수 없습니다: ${label}`);
+    }
+    return { src, dest, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
+}
+
+export async function verifyRestoredFiles(plan: RelocationPlan) {
+    for (const move of plan.moves) {
+        const source = await originalFs.promises.lstat(move.src);
+        if (
+            !source.isFile() ||
+            source.size !== move.size ||
+            Math.trunc(source.mtimeMs) !== move.mtimeMs
+        ) {
+            throw new Error(`원래 파일의 크기와 수정 시각을 확인하세요. ${move.src}`);
+        }
+        try {
+            await originalFs.promises.lstat(move.dest);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+            throw error;
+        }
+        throw new Error(
+            `새 폴더에 파일이 남아 있습니다. 원본을 확인하고 다른 파일은 별도로 보관하세요. ${move.dest}`,
+        );
+    }
 }
 
 export function assertNoPathClaimConflict(
@@ -214,6 +309,7 @@ export function assertNoPathClaimConflict(
     destBasePath: string,
     action: "relocate" | "create" = "relocate",
 ) {
+    assertResolvedOwnership(candidate, other);
     for (const otherDirKey of other.exclusiveDirs.keys()) {
         if (candidate.savePaths.has(otherDirKey) || candidate.savePathAncestors.has(otherDirKey)) {
             throw new Error(
@@ -295,6 +391,12 @@ export function checkDirectTargetFolderConflict(
     const resolvedSave = resolveClaimDirectory(savePath, claim.directories);
     const resolvedTargetDir = resolveClaimDirectory(targetDir, claim.directories);
     if (
+        hasPathAtOrAbove(resolvedSave, claim.unresolvedDirs) ||
+        hasPathAtOrAbove(resolvedTargetDir, claim.unresolvedDirs)
+    ) {
+        throw new Error(UNRESOLVED_OWNERSHIP);
+    }
+    if (
         hasPathAtOrAbove(resolvedSave, claim.exclusiveDirs) ||
         hasPathAtOrAbove(resolvedTargetDir, claim.exclusiveDirs)
     ) {
@@ -323,6 +425,10 @@ export function isDirectTargetFileConflict(filePath: string, claim: NormalizedPa
 export class RelocationPathRegistry {
     private readonly reservations = new Map<string, NormalizedPathClaim>();
 
+    public restore(ownerId: string, input: PathClaimInput) {
+        this.reservations.set(ownerId, createNormalizedPathClaim(input, "persisted"));
+    }
+
     public reserve(
         ownerId: string,
         input: PathClaimInput,
@@ -333,7 +439,10 @@ export class RelocationPathRegistry {
         const candidate = createNormalizedPathClaim(input);
         assertNoPathClaimConflict(candidate, otherPersisted, destBasePath);
         // Check persisted source ownership only for files that actually exist and will move.
-        if (sources) addClaimPaths(candidate, sources);
+        if (sources) {
+            addClaimPaths(candidate, sources);
+            assertResolvedOwnership(candidate, otherPersisted);
+        }
         for (const [otherOwner, otherClaim] of this.reservations) {
             if (otherOwner === ownerId) {
                 continue;
@@ -476,14 +585,15 @@ export async function assertNoTargetCollisions(options: {
         checked.add(key);
 
         const label = formatConflictLabel(options.destBasePath, resolved);
-        if (options.otherUnfinishedTargets.has(key) || otherAncestors.has(key)) {
+        const claimKey = toComparableResolvedKey(resolved);
+        if (options.otherUnfinishedTargets.has(claimKey) || otherAncestors.has(claimKey)) {
             throw new Error(`선택한 폴더에 다른 다운로드와 겹치는 파일이 있습니다: ${label}`);
         }
 
         let ancestor = path.dirname(resolved);
         while (true) {
             const ancestorKey = normalizeComparablePath(ancestor);
-            if (options.otherUnfinishedTargets.has(ancestorKey)) {
+            if (options.otherUnfinishedTargets.has(toComparableResolvedKey(ancestor))) {
                 throw new Error(
                     `선택한 폴더에 다른 다운로드와 겹치는 파일이 있습니다: ${formatConflictLabel(options.destBasePath, ancestor)}`,
                 );

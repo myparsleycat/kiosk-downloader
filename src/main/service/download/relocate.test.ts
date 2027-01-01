@@ -13,6 +13,7 @@ import {
     assertNoTargetCollisions,
     createNormalizedPathClaim,
     executeRelocationMoves,
+    isDirectTargetFileConflict,
     isPathInside,
     normalizeComparablePath,
 } from "./relocate";
@@ -341,6 +342,21 @@ describe("download relocation helpers", () => {
                 destBasePath: targetDir,
             }),
         ).rejects.toThrow("다른 다운로드와 겹치는 파일");
+    });
+
+    it("avoids differently cased persisted and reserved Direct targets on macOS", () => {
+        vi.stubGlobal("process", Object.create(process, { platform: { value: "darwin" } }));
+        try {
+            const input = { files: [path.join(tempDir, "Folder", "Report.bin")] };
+            const target = path.join(tempDir, "folder", "REPORT.BIN");
+            const registry = new RelocationPathRegistry();
+            registry.reserve("moving", input, createNormalizedPathClaim(), tempDir);
+
+            expect(isDirectTargetFileConflict(target, createNormalizedPathClaim(input))).toBe(true);
+            expect(registry.checkDirectTargetConflict(target, tempDir)).toBe("renameable");
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 
     it("distinguishes renameable direct target conflicts from folder-level blocks", async () => {

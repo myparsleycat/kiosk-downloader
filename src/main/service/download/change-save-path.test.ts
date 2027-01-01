@@ -6,6 +6,7 @@ import { pathExists } from "@main/lib/asar-safe-fs";
 import { SAVE_PATH_STOP_CONFIRMATION_REQUIRED } from "@shared/download-errors";
 import type { DirNode } from "@shared/types";
 import fse from "fs-extra";
+import originalFs from "original-fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { KioskDownloader } from "../..";
@@ -504,7 +505,7 @@ describe("DownloadService.changeSavePath", () => {
         expect(await pathExists(path.join(newDir, "data.bin"))).toBe(false);
     });
 
-    it.each(["direct", "bundle", "finished child"])(
+    it.each(["direct", "finished direct", "bundle", "finished child"])(
         "preserves both locations and stops %s recovery when a rollback is incomplete",
         async (kind) => {
             const { service, internals } = await createServiceHarness();
@@ -514,7 +515,11 @@ describe("DownloadService.changeSavePath", () => {
             const source = makeLoadedKioskCollection("rollback", "Bundle", [
                 { id: "f1", name: "data.bin", size: 8 },
             ]);
-            const bundleId = kind === "direct" ? undefined : "55554444-1111-2222-3333-444444444444";
+            const bundleId =
+                kind === "bundle" || kind === "finished child"
+                    ? "55554444-1111-2222-3333-444444444444"
+                    : undefined;
+            const finished = kind === "finished direct" || kind === "finished child";
             if (bundleId) {
                 repository.insertBundle({
                     id: bundleId,
@@ -553,15 +558,16 @@ describe("DownloadService.changeSavePath", () => {
                 ordinal: 0,
             });
             const id = bundleId ?? collectionId;
-            if (kind === "finished child") {
+            if (finished) {
                 repository.completeFile(repository.listFiles(collectionId)[0]!.id);
                 repository.markCollectionStatus(collectionId, "completed");
             }
-            const file = kind === "finished child" ? "data.bin" : "data.bin.part";
+            const file = finished ? "data.bin" : "data.bin.part";
             const src = path.join(oldDir, subdir, file);
             const dest = path.join(newDir, subdir, file);
             await fse.outputFile(src, "original");
             const schedule = vi.spyOn(scheduler, "requestSchedule").mockImplementation(() => {});
+            const unsuspend = vi.spyOn(scheduler, "resumeSuspendedCollection");
             vi.spyOn(
                 repository,
                 bundleId ? "updateBundleSavePaths" : "updateCollectionSavePath",
@@ -580,10 +586,94 @@ describe("DownloadService.changeSavePath", () => {
             expect(repository.getItem(id)?.error).toContain(newDir);
             await service.restoreStartupState();
             expect(repository.getItem(id)?.status).toBe("error");
+            await expect(service.resumeCollection(id, { force: true })).rejects.toThrow();
+            expect(unsuspend).not.toHaveBeenCalled();
+            expect(schedule).not.toHaveBeenCalled();
             expect(await fse.readFile(src, "utf8")).toBe("replaced");
             expect(await fse.readFile(dest, "utf8")).toBe("original");
+            await fse.rename(dest, `${dest}.backup`);
+            await fse.utimes(src, 1, 1);
+            await expect(service.resumeCollection(id, { force: true })).rejects.toThrow();
+            expect(unsuspend).not.toHaveBeenCalled();
+            await fse.rename(src, path.join(tempDir, "replacement"));
+            await fse.rename(`${dest}.backup`, src);
+            await service.resumeCollection(id, { force: true });
+            expect(repository.getItem(id)?.status).toBe(finished ? "completed" : "queued");
+            expect(unsuspend).toHaveBeenCalledWith(collectionId, false);
         },
     );
+
+    it("keeps recovery visible across a failed status write and restart until files and DB are safe", async () => {
+        const { service, internals, kd, db } = await createServiceHarness();
+        const oldDir = path.join(tempDir, "old");
+        const newDir = path.join(tempDir, "new");
+        const src = path.join(oldDir, "data.bin.part");
+        const dest = path.join(newDir, "data.bin.part");
+        const id = internals.repository.insertDownload({
+            loaded: makeLoadedKioskCollection("recovery", "Recovery", [
+                { id: "f1", name: "data.bin", size: 16 },
+            ]),
+            url: "https://kiosk.ac/c/recovery",
+            savePath: oldDir,
+            selectedPaths: ["data.bin"],
+            asciiFilenames: false,
+        });
+        await fse.outputFile(src, "original");
+        db.run(`CREATE TRIGGER fail_recovery BEFORE UPDATE OF "status" ON "download_collection"
+                WHEN NEW."status" = 'error' BEGIN SELECT RAISE(ABORT, 'status unavailable'); END`);
+        vi.spyOn(internals.repository, "updateCollectionSavePath").mockImplementationOnce(() => {
+            fse.writeFileSync(src, "replaced");
+            throw new Error("SQLITE_BUSY");
+        });
+        const release = vi.spyOn(internals.scheduler, "resumeSuspendedCollection");
+        await expect(service.changeSavePath(id, newDir)).rejects.toMatchObject({
+            rollbackState: "partial-rollback",
+        });
+        const [item] = (await service.list()).items;
+        expect(item?.status).toBe("error");
+        expect(item?.error).toContain(oldDir);
+        expect(item?.error).toContain(newDir);
+        await expect(service.resumeCollection(id, { force: true })).rejects.toThrow();
+        expect(release).not.toHaveBeenCalled();
+
+        const restarted = new DownloadService(kd);
+        const { scheduler, repository } = restarted as unknown as ServiceInternals;
+        const schedule = vi.spyOn(scheduler, "requestSchedule").mockImplementation(() => {});
+        const unsuspend = vi.spyOn(scheduler, "resumeSuspendedCollection");
+        await restarted.restoreStartupState();
+        expect((await restarted.list()).items[0]?.error).toBe(item?.error);
+        expect(await fse.readFile(src, "utf8")).toBe("replaced");
+        expect(await fse.readFile(dest, "utf8")).toBe("original");
+        await fse.rename(src, `${src}.backup`);
+        await fse.rename(dest, src);
+        await expect(restarted.resumeCollection(id, { force: true })).rejects.toThrow();
+        expect(unsuspend).not.toHaveBeenCalled();
+        expect(schedule).not.toHaveBeenCalled();
+
+        const other = repository.insertDownload({
+            loaded: makeLoadedKioskCollection("other", "Other", [
+                { id: "other", name: "data.bin", size: 4 },
+            ]),
+            url: "https://kiosk.ac/c/other",
+            savePath: path.join(tempDir, "other"),
+            selectedPaths: ["data.bin"],
+            asciiFilenames: false,
+            startPaused: true,
+        });
+        await expect(restarted.changeSavePath(other, newDir)).rejects.toThrow(
+            "다른 다운로드와 겹치는 파일",
+        );
+        db.run("DROP TRIGGER fail_recovery");
+        await restarted.resumeCollection(id, { force: true });
+        expect(repository.getCollection(id)?.status).toBe("queued");
+        expect(unsuspend).toHaveBeenCalledWith(id, false);
+        expect(schedule).toHaveBeenCalled();
+        expect(await fse.readFile(src, "utf8")).toBe("original");
+        await restarted.changeSavePath(other, newDir);
+        const next = new DownloadService(kd);
+        await next.restoreStartupState();
+        expect((await next.list()).items.find((entry) => entry.id === id)?.status).toBe("queued");
+    });
 
     it("blocks concurrent save-path changes targeting the same unfinished filename in one folder", async () => {
         const { service, internals } = await createServiceHarness();
@@ -2640,6 +2730,47 @@ describe("DownloadService.changeSavePath", () => {
         expect(await fse.readFile(path.join(targetDir, "file (3).bin"), "utf8")).toBe("DIRECT");
     });
 
+    it.each(["folder", "alias"])(
+        "keeps inaccessible %s history out of unrelated moves but blocks aliases into it",
+        async (kind) => {
+            const { service, internals } = await createServiceHarness();
+            const history = path.join(tempDir, "history");
+            const alias = path.join(tempDir, "alias");
+            const oldDir = path.join(tempDir, "old");
+            const newDir = path.join(tempDir, "new");
+            await fse.ensureDir(history);
+            await fse.symlink(history, alias, process.platform === "win32" ? "junction" : "dir");
+            const insert = (name: string, savePath: string) =>
+                internals.repository.insertDownload({
+                    loaded: makeLoadedKioskCollection(name, name, [{ id: name, name, size: 4 }]),
+                    url: `https://kiosk.ac/c/${name}`,
+                    savePath,
+                    selectedPaths: [name],
+                    asciiFilenames: false,
+                    startPaused: true,
+                });
+            const inaccessible = kind === "alias" ? alias : history;
+            const candidate = kind === "alias" ? history : alias;
+            const past = insert("past.bin", inaccessible);
+            internals.repository.completeFile(internals.repository.listFiles(past)[0]!.id);
+            const moving = insert("moving.bin", oldDir);
+            await fse.outputFile(path.join(oldDir, "moving.bin.part"), "data");
+            const realpath = originalFs.realpathSync.native;
+            vi.spyOn(originalFs.realpathSync, "native").mockImplementation((dir) => {
+                if (dir === inaccessible)
+                    throw Object.assign(new Error("Access denied"), { code: "EACCES" });
+                return realpath(dir);
+            });
+
+            await service.changeSavePath(moving, newDir);
+            await expect(
+                service.changeSavePath(moving, path.join(candidate, "new")),
+            ).rejects.toThrow("경로가 겹치는지 확인할 수 없습니다");
+            expect(internals.repository.getCollection(moving)?.savePath).toBe(newDir);
+            expect(await fse.readFile(path.join(newDir, "moving.bin.part"), "utf8")).toBe("data");
+        },
+    );
+
     it("does not re-query DB ownership on disk collisions when no DB ownership change occurred", async () => {
         const { service, internals, settingGet } = await createServiceHarness();
         settingGet.mockImplementation(async (key: unknown) =>
@@ -2726,6 +2857,11 @@ describe("DownloadService.changeSavePath", () => {
             internals.repository,
             "listStandaloneCollectionSavePaths",
         );
+        const realpath = originalFs.realpathSync.native;
+        vi.spyOn(originalFs.realpathSync, "native").mockImplementation((dir) => {
+            if (dir === otherDir) throw Object.assign(new Error("Offline"), { code: "EIO" });
+            return realpath(dir);
+        });
 
         const created = await service.create({
             draftId: "draft-many-disk",

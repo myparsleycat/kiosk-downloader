@@ -20,6 +20,7 @@ import { normalizePath } from "@shared/utils";
 import { isZipExtractMode, listZipNodes } from "@shared/zip-tree";
 
 import type { KioskDownloader } from "../..";
+import type { RelocationPlan } from "./relocate";
 import type {
     CreateDownloadRecord,
     DownloadBundleRow,
@@ -39,6 +40,7 @@ import { parseWorkuploadFileSourceMeta, readRangeSupported } from "./types";
 import { buildZipEntrySegmentChunks, supportsZipEntryPoolDownload } from "./zip-segment-map";
 
 const COLLECTION_EXPIRED_ERROR = "Collection has expired.";
+const RELOCATION_PLAN_PREFIX = "download-relocation:";
 export const RELOCATION_RECOVERY_REQUIRED = "저장 경로 변경을 완전히 되돌리지 못했습니다.";
 
 const COLLECTION_SELECT = `"id",
@@ -891,6 +893,36 @@ export class DownloadRepository {
         this.bumpPathOwnershipVersion();
     }
 
+    public saveRelocationPlan(id: string, plan: RelocationPlan) {
+        return this.kd.lib.db.appState.upsert(
+            RELOCATION_PLAN_PREFIX + id,
+            JSON.stringify(plan),
+            nowIso(),
+        );
+    }
+
+    public async listRelocationPlans() {
+        const rows = await this.kd.lib.db.appState.listByPrefix(RELOCATION_PLAN_PREFIX);
+        return rows.map((row) => ({
+            id: row.key.slice(RELOCATION_PLAN_PREFIX.length),
+            plan: JSON.parse(row.value) as RelocationPlan,
+        }));
+    }
+
+    public clearRelocationPlan(id: string) {
+        this.kd.lib.db.run(`DELETE FROM "app_state" WHERE "key" = ?`, [
+            RELOCATION_PLAN_PREFIX + id,
+        ]);
+    }
+
+    public finishRelocationRecovery(id: string) {
+        return this.kd.lib.db.transaction(() => {
+            this.recomputeCollectionStatus(id);
+            this.clearRelocationPlan(id);
+            return this.getCollection(id)?.status;
+        });
+    }
+
     public markRelocationRecoveryRequired(id: string, message: string) {
         const timestamp = nowIso();
         this.kd.lib.db.transaction((tx) => {
@@ -1684,6 +1716,7 @@ export class DownloadRepository {
                 [savePath, nowIso(), collectionId],
             );
             this.recomputeCollectionStatus(collectionId);
+            this.clearRelocationPlan(collectionId);
         });
         this.bumpPathOwnershipVersion();
     }
@@ -1709,6 +1742,7 @@ export class DownloadRepository {
                     [child.savePath, timestamp, child.collectionId, bundleId],
                 );
             }
+            this.clearRelocationPlan(bundleId);
         });
         this.bumpPathOwnershipVersion();
     }
