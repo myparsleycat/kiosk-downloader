@@ -303,29 +303,43 @@ export function DownloadDetail({
             progress={progress}
             collectionStatus={status}
             provider={collection.provider}
-            onPauseFile={(fileId, fileTransferControl) =>
-              runWithStopConfirmation(fileTransferControl, "file", () =>
-                runAction("file", () => window.api.invoke("download:pauseFile", item.id, fileId)),
-              )
+            onPauseFile={
+              changingSavePath
+                ? undefined
+                : (fileId, fileTransferControl) =>
+                    runWithStopConfirmation(fileTransferControl, "file", () =>
+                      runAction("file", () =>
+                        window.api.invoke("download:pauseFile", item.id, fileId),
+                      ),
+                    )
             }
-            onResumeFile={(fileId, force) =>
-              runAction("file", () =>
-                window.api.invoke("download:resumeFile", item.id, fileId, { force }),
-              )
+            onResumeFile={
+              changingSavePath
+                ? undefined
+                : (fileId, force) =>
+                    runAction("file", () =>
+                      window.api.invoke("download:resumeFile", item.id, fileId, { force }),
+                    )
             }
-            onIncludeFile={(fileId) =>
-              runAction(
-                "file",
-                () => window.api.invoke("download:includeFile", item.id, fileId),
-                "다운로드 큐에 추가했습니다",
-              )
+            onIncludeFile={
+              changingSavePath
+                ? undefined
+                : (fileId) =>
+                    runAction(
+                      "file",
+                      () => window.api.invoke("download:includeFile", item.id, fileId),
+                      "다운로드 큐에 추가했습니다",
+                    )
             }
-            onIncludeFolder={(folderPath) =>
-              runAction(
-                "folder",
-                () => window.api.invoke("download:includeFolder", item.id, folderPath),
-                "다운로드 큐에 추가했습니다",
-              )
+            onIncludeFolder={
+              changingSavePath
+                ? undefined
+                : (folderPath) =>
+                    runAction(
+                      "folder",
+                      () => window.api.invoke("download:includeFolder", item.id, folderPath),
+                      "다운로드 큐에 추가했습니다",
+                    )
             }
             onError={setErrorDetails}
           />

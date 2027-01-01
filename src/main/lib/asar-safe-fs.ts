@@ -98,12 +98,7 @@ export type ExclusiveMoveCleanupError = NodeJS.ErrnoException & {
     cleanupError?: string;
 };
 
-/**
- * Atomically moves `src` to `dest` without overwriting an existing `dest`.
- * Uses hard-link + unlink on the same filesystem so `dest` existence fails atomically with
- * `EEXIST`, and falls back to `COPYFILE_EXCL` + unlink across devices or filesystems without
- * hard-link support. If unlinking `src` fails after `dest` was created, `dest` is cleaned up.
- */
+/** Creates the destination exclusively, even across filesystems without hard-link support. */
 export async function moveFileExclusive(src: string, dest: string) {
     await originalFs.promises.mkdir(path.dirname(dest), { recursive: true });
     try {
@@ -116,35 +111,18 @@ export async function moveFileExclusive(src: string, dest: string) {
         if (!code || !LINK_FALLBACK_CODES.has(code)) {
             throw error;
         }
-        try {
-            await originalFs.promises.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
-        } catch (copyError) {
-            if (!hasErrorCode(copyError, "EEXIST")) {
-                await originalFs.promises.unlink(dest).catch(() => undefined);
-            }
-            throw copyError;
-        }
+        await originalFs.promises.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
     }
 
     try {
         await originalFs.promises.unlink(src);
     } catch (unlinkError) {
-        try {
-            await originalFs.promises.unlink(dest);
-        } catch (cleanupError) {
-            const unlinkMessage =
-                unlinkError instanceof Error ? unlinkError.message : String(unlinkError);
-            const cleanupMessage =
-                cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-            const wrapped = new Error(
-                `${unlinkMessage} (cleanup failed for ${dest}: ${cleanupMessage})`,
-                { cause: unlinkError },
-            ) as ExclusiveMoveCleanupError;
-            wrapped.cleanupFailedDest = dest;
-            wrapped.cleanupError = cleanupMessage;
-            throw wrapped;
-        }
-        throw unlinkError;
+        // A different file can replace dest even between an identity check and unlink().
+        const error: ExclusiveMoveCleanupError =
+            unlinkError instanceof Error ? unlinkError : new Error(String(unlinkError));
+        error.cleanupFailedDest = dest;
+        error.cleanupError = `Destination retained after source removal failed (${dest}): ${error.message}`;
+        throw error;
     }
 }
 

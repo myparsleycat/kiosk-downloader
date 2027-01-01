@@ -240,12 +240,22 @@ describe("DownloadService.changeSavePath", () => {
         internals.repository.markCollectionStatus(collectionId, "downloading");
         await fse.outputFile(path.join(oldDir, "movie.bin.part"), "partial");
 
+        const suspend = internals.scheduler.suspendCollection.bind(internals.scheduler);
         const suspendSpy = vi
             .spyOn(internals.scheduler, "suspendCollection")
-            .mockResolvedValue(undefined);
-        const resumeSpy = vi
-            .spyOn(internals.scheduler, "resumeSuspendedCollection")
-            .mockImplementation(() => undefined);
+            .mockImplementationOnce(async (id) => {
+                await suspend(id);
+                throw new Error("suspension failed");
+            });
+        vi.spyOn(internals.scheduler, "requestSchedule").mockImplementation(() => {});
+        const resumeSpy = vi.spyOn(internals.scheduler, "resumeSuspendedCollection");
+
+        await expect(service.changeSavePath(collectionId, newDir)).rejects.toThrow(
+            "suspension failed",
+        );
+        expect(resumeSpy).toHaveBeenCalledWith(collectionId, true);
+        expect(internals.repository.getCollection(collectionId)?.savePath).toBe(oldDir);
+        resumeSpy.mockClear();
 
         const updated = await service.changeSavePath(collectionId, newDir);
 
@@ -493,6 +503,87 @@ describe("DownloadService.changeSavePath", () => {
         expect(await fse.readFile(path.join(oldDir, "data.bin"), "utf8")).toBe("original");
         expect(await pathExists(path.join(newDir, "data.bin"))).toBe(false);
     });
+
+    it.each(["direct", "bundle", "finished child"])(
+        "preserves both locations and stops %s recovery when a rollback is incomplete",
+        async (kind) => {
+            const { service, internals } = await createServiceHarness();
+            const { repository, scheduler } = internals;
+            const oldDir = path.join(tempDir, "old");
+            const newDir = path.join(tempDir, "new");
+            const source = makeLoadedKioskCollection("rollback", "Bundle", [
+                { id: "f1", name: "data.bin", size: 8 },
+            ]);
+            const bundleId = kind === "direct" ? undefined : "55554444-1111-2222-3333-444444444444";
+            if (bundleId) {
+                repository.insertBundle({
+                    id: bundleId,
+                    sourceInput: "kds:rollback",
+                    name: "Bundle",
+                    treeJson: JSON.stringify(source.collection.tree),
+                    manifestJson: JSON.stringify({
+                        selectedPaths: ["data.bin"],
+                        splitFiles: [],
+                        renames: {},
+                    }),
+                    savePath: oldDir,
+                    expires: source.collection.expires,
+                    startPaused: false,
+                });
+            }
+            const subdir = bundleId ? path.join(getBundleTempDirName(bundleId), "0") : "";
+            const collectionId = repository.insertDownload({
+                loaded: bundleId
+                    ? source
+                    : {
+                          provider: "direct",
+                          rootId: source.rootId,
+                          passwordProtected: false,
+                          collection: { ...source.collection, provider: "direct" },
+                          fileMeta: {
+                              rangeSupported: false,
+                              finalUrl: "https://example.com/data.bin",
+                          },
+                      },
+                url: "https://example.com/data.bin",
+                savePath: path.join(oldDir, subdir),
+                selectedPaths: ["data.bin"],
+                asciiFilenames: false,
+                bundleId,
+                ordinal: 0,
+            });
+            const id = bundleId ?? collectionId;
+            if (kind === "finished child") {
+                repository.completeFile(repository.listFiles(collectionId)[0]!.id);
+                repository.markCollectionStatus(collectionId, "completed");
+            }
+            const file = kind === "finished child" ? "data.bin" : "data.bin.part";
+            const src = path.join(oldDir, subdir, file);
+            const dest = path.join(newDir, subdir, file);
+            await fse.outputFile(src, "original");
+            const schedule = vi.spyOn(scheduler, "requestSchedule").mockImplementation(() => {});
+            vi.spyOn(
+                repository,
+                bundleId ? "updateBundleSavePaths" : "updateCollectionSavePath",
+            ).mockImplementationOnce(() => {
+                fse.writeFileSync(src, "replaced");
+                throw new Error("SQLITE_BUSY");
+            });
+
+            await expect(service.changeSavePath(id, newDir)).rejects.toMatchObject({
+                rollbackState: "partial-rollback",
+            });
+            expect(schedule).not.toHaveBeenCalled();
+            expect(repository.listRunnableCollections()).toHaveLength(0);
+            expect(repository.getItem(id)?.status).toBe("error");
+            expect(repository.getItem(id)?.error).toContain(oldDir);
+            expect(repository.getItem(id)?.error).toContain(newDir);
+            await service.restoreStartupState();
+            expect(repository.getItem(id)?.status).toBe("error");
+            expect(await fse.readFile(src, "utf8")).toBe("replaced");
+            expect(await fse.readFile(dest, "utf8")).toBe("original");
+        },
+    );
 
     it("blocks concurrent save-path changes targeting the same unfinished filename in one folder", async () => {
         const { service, internals } = await createServiceHarness();
@@ -895,6 +986,85 @@ describe("DownloadService.changeSavePath", () => {
         expect(await pathExists(path.join(newDir, "data.bin"))).toBe(false);
     });
 
+    it.each(["file", "folder", "bundle file"])(
+        "blocks a conflicting %s inclusion after taking the source ownership snapshot",
+        async (kind) => {
+            const { service, internals } = await createServiceHarness();
+            const { repository, scheduler } = internals;
+            const oldDir = path.join(tempDir, "shared");
+            const newDir = path.join(tempDir, "new");
+            const movingId = repository.insertDownload({
+                loaded: makeLoadedKioskCollection("a", "A", [
+                    { id: "a", name: "movie.bin", size: 10 },
+                ]),
+                url: "https://kiosk.ac/c/a",
+                savePath: oldDir,
+                selectedPaths: ["movie.bin"],
+                asciiFilenames: false,
+                startPaused: true,
+            });
+            const bundleId =
+                kind === "bundle file" ? "12345678-1111-2222-3333-444444444444" : undefined;
+            const other = makeLoadedKioskCollection("b", "B", [
+                { id: "b1", name: "keep.bin", size: 4 },
+                { id: "b2", name: "movie.bin", size: 10 },
+            ]);
+            if (bundleId) {
+                repository.insertBundle({
+                    id: bundleId,
+                    sourceInput: "kds:b",
+                    name: "B",
+                    treeJson: JSON.stringify(other.collection.tree),
+                    manifestJson: JSON.stringify({
+                        selectedPaths: ["keep.bin"],
+                        splitFiles: [],
+                        renames: {},
+                    }),
+                    savePath: oldDir,
+                    expires: other.collection.expires,
+                    startPaused: true,
+                });
+            }
+            const otherDir = bundleId
+                ? path.join(oldDir, getBundleTempDirName(bundleId), "0")
+                : oldDir;
+            const otherId = repository.insertDownload({
+                loaded: other,
+                url: "https://kiosk.ac/c/b",
+                savePath: otherDir,
+                selectedPaths: ["keep.bin"],
+                asciiFilenames: false,
+                startPaused: true,
+                bundleId,
+                ordinal: 0,
+            });
+            const file = repository.listFiles(otherId).find((entry) => entry.path === "movie.bin")!;
+            const part = path.join(otherDir, "movie.bin.part");
+            vi.spyOn(scheduler, "resumeFile").mockImplementation(() =>
+                fse.outputFileSync(part, "B"),
+            );
+            const realStat = fse.stat.bind(fse);
+            let inclusion: Promise<unknown> | undefined;
+            vi.spyOn(fse, "stat").mockImplementation(async (target) => {
+                if (!inclusion && target === path.join(oldDir, "movie.bin.part")) {
+                    inclusion =
+                        kind === "folder"
+                            ? service.includeFolder(otherId, "")
+                            : service.includeFile(bundleId ?? otherId, file.id);
+                    await inclusion.catch(() => undefined);
+                }
+                return realStat(target);
+            });
+
+            await service.changeSavePath(movingId, newDir);
+            expect(await pathExists(path.join(newDir, "movie.bin.part"))).toBe(false);
+            await expect(inclusion).rejects.toThrow("다른 다운로드와 겹치는 파일");
+            expect(repository.getFile(file.id)?.selected).toBe(0);
+            await service.includeFile(bundleId ?? otherId, file.id);
+            expect(await fse.readFile(part, "utf8")).toBe("B");
+        },
+    );
+
     it("moves completed files even when another collection in the same folder has that file unselected", async () => {
         const { service, internals } = await createServiceHarness();
         const sharedDir = path.join(tempDir, "unsel-other-shared");
@@ -1207,6 +1377,12 @@ describe("DownloadService.changeSavePath", () => {
         await expect(service.changeSavePath(colId, otherTempSub)).rejects.toThrow(
             "다른 다운로드의 임시 작업 폴더 내부로는 저장 경로를 변경할 수 없습니다",
         );
+        const alias = path.join(tempDir, "alias");
+        await fse.symlink(otherTempRoot, alias, process.platform === "win32" ? "junction" : "dir");
+        await expect(
+            service.changeSavePath(colId, path.join(alias, "new", "child")),
+        ).rejects.toThrow("다른 다운로드의 임시 작업 폴더 내부");
+        expect(await pathExists(path.join(otherTempRoot, "new"))).toBe(false);
         expect(internals.repository.getCollection(colId)?.savePath).toBe(colOldDir);
         expect(await fse.readFile(path.join(colOldDir, "precious.bin"), "utf8")).toBe("precious");
     });

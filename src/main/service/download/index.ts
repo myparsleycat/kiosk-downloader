@@ -97,11 +97,12 @@ import {
     getAllFileTargetPaths,
     getBundleSplitTargetPaths,
     getUnfinishedArtifactPaths,
-    hasPathAtOrAbove,
     isDirectTargetFileConflict,
     isSameOrInside,
     isSamePath,
+    isSourceProtectedByOther,
     normalizeComparablePath,
+    resolveClaimDirectory,
     validateTargetDirectory,
     type DirectTargetConflict,
     type NormalizedPathClaim,
@@ -109,6 +110,7 @@ import {
 } from "./relocate";
 import {
     DownloadRepository,
+    RELOCATION_RECOVERY_REQUIRED,
     isUnderFolderPath,
     listSelectedDownloadPaths,
     parsePauseReason,
@@ -253,6 +255,7 @@ export class DownloadService {
         this.repository.syncExpiredCollections();
         await this.emitUpdate();
         for (const bundle of this.repository.listBundles()) {
+            if (bundle.error?.startsWith(RELOCATION_RECOVERY_REQUIRED)) continue;
             const collections = this.repository.listBundleCollections(bundle.id);
             if (
                 bundle.status !== "completed" &&
@@ -282,7 +285,10 @@ export class DownloadService {
     private async resetNonResumableStartupState() {
         for (const item of this.repository.listItems()) {
             const provider = item.collection.provider;
-            if (provider !== "workupload" && provider !== "direct") {
+            if (
+                (provider !== "workupload" && provider !== "direct") ||
+                item.error?.startsWith(RELOCATION_RECOVERY_REQUIRED)
+            ) {
                 continue;
             }
             const collection = this.repository.getCollection(item.id);
@@ -1510,20 +1516,7 @@ export class DownloadService {
                 ) {
                     const collection = this.repository.getCollection(file.collectionId);
                     if (collection) {
-                        const finalPath = path.join(
-                            collection.savePath,
-                            this.kd.lib.fs.getSafeRelativePath(file.path, {
-                                asciiFilenames: collection.asciiFilenames === 1,
-                            }),
-                        );
-                        this.relocationPaths.assertNoConflict(
-                            {
-                                savePaths: [collection.savePath],
-                                files: getAllFileTargetPaths(finalPath),
-                            },
-                            collection.savePath,
-                            "create",
-                        );
+                        this.assertIncludePathsAvailable(collection, [file]);
                     }
                 }
                 this.repository.includeFile(fileId);
@@ -1557,31 +1550,15 @@ export class DownloadService {
             },
             () => {
                 if (this.relocationPaths.hasReservations()) {
-                    const targetFiles = this.repository
+                    const files = this.repository
                         .listFiles(downloadId)
                         .filter(
                             (file) =>
                                 file.selected === 0 &&
                                 file.completedElsewhere !== 1 &&
                                 isUnderFolderPath(file.path, folderPath),
-                        )
-                        .flatMap((file) =>
-                            getAllFileTargetPaths(
-                                path.join(
-                                    collection.savePath,
-                                    this.kd.lib.fs.getSafeRelativePath(file.path, {
-                                        asciiFilenames: collection.asciiFilenames === 1,
-                                    }),
-                                ),
-                            ),
                         );
-                    if (targetFiles.length > 0) {
-                        this.relocationPaths.assertNoConflict(
-                            { savePaths: [collection.savePath], files: targetFiles },
-                            collection.savePath,
-                            "create",
-                        );
-                    }
+                    if (files.length > 0) this.assertIncludePathsAvailable(collection, files);
                 }
                 return this.repository.includeFolder(downloadId, folderPath);
             },
@@ -1597,6 +1574,55 @@ export class DownloadService {
         }
         await this.emitUpdate(downloadId);
         return this.getEnrichedItem(downloadId);
+    }
+
+    private assertIncludePathsAvailable(
+        collection: DownloadCollectionRow,
+        files: DownloadFileRow[],
+    ) {
+        const safePath = (name: string) =>
+            this.kd.lib.fs.getSafeRelativePath(name, {
+                asciiFilenames: collection.asciiFilenames === 1,
+            });
+        const targets = files.flatMap((file) =>
+            getAllFileTargetPaths(path.join(collection.savePath, safePath(file.path))),
+        );
+        const savePaths = [collection.savePath];
+        const bundle = collection.bundleId && this.repository.getBundle(collection.bundleId);
+        if (bundle) {
+            const manifest = this.parseStoredManifest(bundle.id, bundle.manifestJson);
+            if (!manifest) throw new Error("확장 공유 매니페스트를 읽지 못했습니다.");
+            savePaths.push(bundle.savePath);
+            const included = new Set(files.map((file) => file.remoteId));
+            const splitIds = new Set<string>();
+            const selected = manifest.selectedPaths && new Set(manifest.selectedPaths);
+            for (const split of manifest.splitFiles) {
+                let affected = false;
+                for (const piece of split.pieces) {
+                    if (piece.sourceIndex !== collection.ordinal) continue;
+                    splitIds.add(piece.remoteFileId);
+                    if (included.has(piece.remoteFileId)) affected = true;
+                }
+                if (affected && (!selected || selected.has(split.path))) {
+                    targets.push(
+                        ...getBundleSplitTargetPaths(
+                            path.join(bundle.savePath, safePath(split.path)),
+                        ),
+                    );
+                }
+            }
+            for (const file of files) {
+                if (!splitIds.has(file.remoteId)) {
+                    targets.push(
+                        path.join(
+                            bundle.savePath,
+                            safePath(toDisplayPath(file.path, manifest.renames)),
+                        ),
+                    );
+                }
+            }
+        }
+        this.relocationPaths.assertNoConflict({ savePaths, files: targets }, collection.savePath);
     }
 
     public async remove(collectionId: string) {
@@ -1687,17 +1713,6 @@ export class DownloadService {
         for (const lockId of lockIds) {
             this.relocatingIds.add(lockId);
         }
-        let locksReleased = false;
-        const releaseLocks = () => {
-            if (locksReleased) return;
-            locksReleased = true;
-            this.relocationPaths.release(id);
-            for (const lockId of lockIds) {
-                this.relocationEventSuppressedIds.delete(lockId);
-                this.relocatingIds.delete(lockId);
-            }
-        };
-
         const currentSavePath = bundle ? bundle.savePath : collection!.savePath;
         const logContext: Record<string, unknown> = {
             channel: "download:changeSavePath",
@@ -1714,31 +1729,49 @@ export class DownloadService {
         try {
             const resolvedNext = await validateTargetDirectory(nextSavePath, this.kd.lib.fs);
             logContext.nextSavePath = resolvedNext;
-            if (isSamePath(currentSavePath, resolvedNext)) {
+            if (
+                isSamePath(
+                    resolveClaimDirectory(currentSavePath),
+                    resolveClaimDirectory(resolvedNext),
+                )
+            ) {
                 return this.getEnrichedItem(id);
             }
             if (bundle) {
-                return await this.changeBundleSavePath(
-                    bundle,
-                    resolvedNext,
-                    lockIds,
-                    logContext,
-                    releaseLocks,
-                );
+                return await this.changeBundleSavePath(bundle, resolvedNext, lockIds, logContext);
             }
             return await this.changeCollectionSavePath(
                 collection!.id,
                 resolvedNext,
                 options,
-                lockIds,
                 logContext,
-                releaseLocks,
             );
         } catch (error) {
             if (error instanceof RelocationMoveError) {
                 logContext.rollbackState = error.rollbackState;
                 logContext.movedCount = error.movedCount;
                 logContext.rollbackErrors = error.rollbackErrors;
+                if (error.rollbackState === "partial-rollback") {
+                    const message = `${RELOCATION_RECOVERY_REQUIRED} 원래 폴더(${currentSavePath})와 새 폴더(${path.resolve(nextSavePath.trim())})를 확인하고 파일을 복구한 뒤 다시 시도하세요.`;
+                    try {
+                        this.repository.markRelocationRecoveryRequired(id, message);
+                        for (const collectionId of lockIds) {
+                            if (collectionId !== bundle?.id) {
+                                this.scheduler.resumeSuspendedCollection(collectionId, false);
+                            }
+                        }
+                        await this.emitUpdate(id);
+                        await this.kd.service.transfer.refreshPowerSaveBlock();
+                    } catch (recoveryError) {
+                        error.message = `${message} (${error.message})`;
+                        logCaughtError(
+                            this.kd.logger,
+                            "DownloadService:changeSavePath",
+                            { ...logContext, stage: "mark-recovery-required" },
+                            recoveryError,
+                        );
+                    }
+                }
             }
             if (
                 !(error instanceof Error && error.message === SAVE_PATH_STOP_CONFIRMATION_REQUIRED)
@@ -1747,7 +1780,11 @@ export class DownloadService {
             }
             throw error;
         } finally {
-            releaseLocks();
+            this.relocationPaths.release(id);
+            for (const lockId of lockIds) {
+                this.relocationEventSuppressedIds.delete(lockId);
+                this.relocatingIds.delete(lockId);
+            }
             if (collection?.provider === "mega") {
                 await this.scheduleMegaQuotaResume().catch((error: unknown) => {
                     logCaughtError(
@@ -1785,64 +1822,43 @@ export class DownloadService {
             );
     }
 
-    private isSourceProtectedByOther(
-        srcPath: string,
-        otherPersisted: NormalizedPathClaim,
-        excludedOwnerIds: ReadonlySet<string>,
-    ) {
-        const resolved = path.resolve(srcPath);
-        const key = normalizeComparablePath(resolved);
-        if (
-            otherPersisted.files.has(key) ||
-            hasPathAtOrAbove(resolved, otherPersisted.exclusiveDirs)
-        ) {
-            return true;
-        }
-        return this.relocationPaths.isOwnedByOther(resolved, excludedOwnerIds);
-    }
-
     private async changeCollectionSavePath(
         collectionId: string,
         resolvedNext: string,
         options: ChangeSavePathOptions,
-        lockIds: readonly string[],
         logContext: Record<string, unknown>,
-        releaseLocks: () => void,
     ) {
         const collection = this.repository.getCollection(collectionId);
         if (!collection) {
             throw new Error("Download item not found.");
         }
         const resolvedOld = path.resolve(collection.savePath);
-        let wasActive = false;
-        let eventsSuppressed = false;
-        let suspended = false;
-        let movedAndUpdated = false;
+        if (!options.allowResetNonResumable && this.hasActiveNonResumableFile(collection)) {
+            throw new Error(SAVE_PATH_STOP_CONFIRMATION_REQUIRED);
+        }
 
+        const wasActive = isActiveDownloadStatus(collection.status);
+        const resume = () => {
+            this.relocationEventSuppressedIds.delete(collection.id);
+            const latest = this.repository.getCollection(collection.id);
+            const shouldSchedule =
+                wasActive && latest !== null && isActiveDownloadStatus(latest.status);
+            this.scheduler.resumeSuspendedCollection(collection.id, shouldSchedule);
+        };
+        this.relocationEventSuppressedIds.add(collection.id);
         try {
-            if (!options.allowResetNonResumable && this.hasActiveNonResumableFile(collection)) {
-                throw new Error(SAVE_PATH_STOP_CONFIRMATION_REQUIRED);
-            }
-
-            wasActive = isActiveDownloadStatus(collection.status);
-            for (const lockId of lockIds) {
-                this.relocationEventSuppressedIds.add(lockId);
-            }
-            eventsSuppressed = true;
-
             logContext.stage = "suspend";
             await this.scheduler.suspendCollection(collection.id);
-            suspended = true;
 
             logContext.stage = "plan";
-            const excludedIds = new Set([collection.id]);
             const files = this.repository
                 .listFiles(collection.id)
                 .filter((file) => file.selected === 1 && file.completedElsewhere !== 1);
             const otherPersisted = this.collectPersistedPathClaim({
-                excludedCollectionIds: excludedIds,
+                excludedCollectionIds: new Set([collection.id]),
             });
 
+            const sources: string[] = [];
             const provisionalTargets: string[] = [];
             const plannedEntries = files.map((file) => {
                 const rel = this.kd.lib.fs.getSafeRelativePath(file.path, {
@@ -1851,19 +1867,21 @@ export class DownloadService {
                 const oldFinal = path.join(resolvedOld, rel);
                 const newFinal = path.join(resolvedNext, rel);
                 if (file.status === "completed") {
+                    sources.push(oldFinal);
                     provisionalTargets.push(newFinal);
                 } else {
+                    sources.push(...getAllFileTargetPaths(oldFinal));
                     provisionalTargets.push(...getAllFileTargetPaths(newFinal));
                 }
                 return { file, oldFinal, newFinal };
             });
 
-            // Atomically check and reserve all destination paths before any filesystem await.
             this.relocationPaths.reserve(
                 collection.id,
                 { savePaths: [resolvedNext], files: provisionalTargets },
                 otherPersisted,
                 resolvedNext,
+                { savePaths: [resolvedOld], files: sources },
             );
 
             const moves: RelocationMove[] = [];
@@ -1872,7 +1890,7 @@ export class DownloadService {
             for (const { file, oldFinal, newFinal } of plannedEntries) {
                 if (file.status === "completed") {
                     if (await pathExists(oldFinal)) {
-                        if (this.isSourceProtectedByOther(oldFinal, otherPersisted, excludedIds)) {
+                        if (isSourceProtectedByOther(oldFinal, otherPersisted)) {
                             const label =
                                 path.relative(resolvedOld, oldFinal) || path.basename(oldFinal);
                             throw new Error(
@@ -1891,7 +1909,7 @@ export class DownloadService {
                     const src = oldArtifacts[index]!;
                     const dest = newArtifacts[index]!;
                     if (await pathExists(src)) {
-                        if (this.isSourceProtectedByOther(src, otherPersisted, excludedIds)) {
+                        if (isSourceProtectedByOther(src, otherPersisted)) {
                             const label = path.relative(resolvedOld, src) || path.basename(src);
                             throw new Error(
                                 `다른 다운로드가 사용 중인 파일은 이동할 수 없습니다: ${label}`,
@@ -1923,16 +1941,9 @@ export class DownloadService {
                 },
             });
             logContext.movedCount = movedCount;
-            movedAndUpdated = true;
-        } finally {
-            releaseLocks();
-            if (suspended) {
-                const latest = this.repository.getCollection(collection.id);
-                const shouldSchedule =
-                    wasActive && latest !== null && isActiveDownloadStatus(latest.status);
-                this.scheduler.resumeSuspendedCollection(collection.id, shouldSchedule);
-            }
-            if (!movedAndUpdated && eventsSuppressed) {
+        } catch (error) {
+            if (!RelocationMoveError.isPartialRollback(error)) {
+                resume();
                 try {
                     this.repository.recomputeCollectionStatus(collection.id);
                     await this.emitUpdate(collection.id);
@@ -1946,8 +1957,10 @@ export class DownloadService {
                     );
                 }
             }
+            throw error;
         }
 
+        resume();
         logContext.stage = "emit";
         await this.emitUpdate(collection.id);
         await this.kd.service.transfer.refreshPowerSaveBlock();
@@ -1959,7 +1972,6 @@ export class DownloadService {
         resolvedNext: string,
         lockIds: readonly string[],
         logContext: Record<string, unknown>,
-        releaseLocks: () => void,
     ) {
         const resolvedOld = path.resolve(bundle.savePath);
         const tempDirName = getBundleTempDirName(bundle.id);
@@ -1968,11 +1980,15 @@ export class DownloadService {
 
         let activeChildIds = new Set<string>();
         let eventsSuppressed = false;
-        let movedAndUpdated = false;
         let detachedCoordinator = false;
 
         try {
-            if (isSameOrInside(resolvedNext, oldTempRoot)) {
+            if (
+                isSameOrInside(
+                    resolveClaimDirectory(resolvedNext),
+                    resolveClaimDirectory(oldTempRoot),
+                )
+            ) {
                 throw new Error("임시 작업 폴더 내부로는 저장 경로를 변경할 수 없습니다.");
             }
             logContext.stage = "await-finalization";
@@ -2051,20 +2067,22 @@ export class DownloadService {
             }
 
             const excludedCollectionIds = new Set(children.map((child) => child.id));
-            const excludedOwnerIds = new Set([bundle.id, ...excludedCollectionIds]);
             const otherPersisted = this.collectPersistedPathClaim({
                 excludedCollectionIds,
                 excludedBundleId: bundle.id,
             });
+            const sources: string[] = [];
             const provisionalTargets: string[] = [];
             for (const splitFile of selectedSplitFiles) {
                 const safePath = this.kd.lib.fs.getSafeRelativePath(splitFile.path, {
                     asciiFilenames,
                 });
                 const newFinal = path.join(resolvedNext, safePath);
+                sources.push(...getBundleSplitTargetPaths(path.join(resolvedOld, safePath)));
                 provisionalTargets.push(...getBundleSplitTargetPaths(newFinal));
             }
             for (const entry of plainEntries) {
+                sources.push(path.join(resolvedOld, entry.displayRel));
                 provisionalTargets.push(path.join(resolvedNext, entry.displayRel));
             }
             this.relocationPaths.reserve(
@@ -2076,6 +2094,7 @@ export class DownloadService {
                 },
                 otherPersisted,
                 resolvedNext,
+                { savePaths: [resolvedOld], files: sources, exclusiveDirs: [oldTempRoot] },
             );
 
             // Reject if the target already has a directory with this bundle's temp name, because
@@ -2092,7 +2111,7 @@ export class DownloadService {
                 if (addedSrcKeys.has(key) || !(await pathExists(src))) {
                     return;
                 }
-                if (this.isSourceProtectedByOther(src, otherPersisted, excludedOwnerIds)) {
+                if (isSourceProtectedByOther(src, otherPersisted)) {
                     const label = path.relative(resolvedOld, src) || path.basename(src);
                     throw new Error(
                         `다른 다운로드가 사용 중인 파일은 이동할 수 없습니다: ${label}`,
@@ -2244,10 +2263,8 @@ export class DownloadService {
             ) {
                 await removeTree(oldTempRoot).catch(() => undefined);
             }
-            movedAndUpdated = true;
-        } finally {
-            releaseLocks();
-            if (eventsSuppressed && !movedAndUpdated) {
+        } catch (error) {
+            if (eventsSuppressed && !RelocationMoveError.isPartialRollback(error)) {
                 try {
                     await this.resumeBundleAfterRelocation(
                         bundle.id,
@@ -2263,6 +2280,7 @@ export class DownloadService {
                     );
                 }
             }
+            throw error;
         }
 
         logContext.stage = "resume-bundle";
@@ -2278,6 +2296,8 @@ export class DownloadService {
     ) {
         const bundle = this.repository.getBundle(bundleId);
         const children = this.repository.listBundleCollections(bundleId);
+        this.relocationEventSuppressedIds.delete(bundleId);
+        for (const child of children) this.relocationEventSuppressedIds.delete(child.id);
         const failedChild = children.find(
             (child) => child.status === "error" || child.status === "expired",
         );

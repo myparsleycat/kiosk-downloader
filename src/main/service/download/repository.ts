@@ -39,6 +39,7 @@ import { parseWorkuploadFileSourceMeta, readRangeSupported } from "./types";
 import { buildZipEntrySegmentChunks, supportsZipEntryPoolDownload } from "./zip-segment-map";
 
 const COLLECTION_EXPIRED_ERROR = "Collection has expired.";
+export const RELOCATION_RECOVERY_REQUIRED = "저장 경로 변경을 완전히 되돌리지 못했습니다.";
 
 const COLLECTION_SELECT = `"id",
                     "share_id" AS "shareId",
@@ -339,14 +340,19 @@ export class DownloadRepository {
     }
 
     public syncExpiredCollections() {
-        const collections = this.kd.lib.db.all<Pick<DownloadCollectionRow, "id" | "expires">>(
-            `SELECT "id", "expires"
+        const collections = this.kd.lib.db.all<
+            Pick<DownloadCollectionRow, "id" | "expires" | "error">
+        >(
+            `SELECT "id", "expires", "error"
              FROM "download_collection"
              WHERE "status" NOT IN ('completed', 'expired')`,
         );
         const timestamp = nowIso();
         for (const collection of collections) {
-            if (!isCollectionExpired(collection.expires)) {
+            if (
+                !isCollectionExpired(collection.expires) ||
+                collection.error?.startsWith(RELOCATION_RECOVERY_REQUIRED)
+            ) {
                 continue;
             }
             this.kd.lib.db.run(
@@ -882,6 +888,24 @@ export class DownloadRepository {
             `UPDATE "download_bundle" SET "status" = ?, "updated_at" = ?, "error" = ? WHERE "id" = ?`,
             [status, nowIso(), error ?? null, bundleId],
         );
+        this.bumpPathOwnershipVersion();
+    }
+
+    public markRelocationRecoveryRequired(id: string, message: string) {
+        const timestamp = nowIso();
+        this.kd.lib.db.transaction((tx) => {
+            tx.run(
+                `UPDATE "download_collection"
+                 SET "status" = 'error', "error" = ?, "updated_at" = ?, "pause_reason_json" = NULL
+                 WHERE "id" = ? OR ("bundle_id" = ? AND "status" != 'completed')`,
+                [message, timestamp, id, id],
+            );
+            tx.run(
+                `UPDATE "download_bundle"
+                 SET "status" = 'error', "error" = ?, "updated_at" = ? WHERE "id" = ?`,
+                [message, timestamp, id],
+            );
+        });
         this.bumpPathOwnershipVersion();
     }
 

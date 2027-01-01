@@ -166,28 +166,61 @@ describe("download relocation helpers", () => {
         expect(fs.readFileSync(dest1, "utf8")).toBe("first");
     });
 
-    it("cleans up the copied destination file when EXDEV copy succeeds but unlinking src fails", async () => {
-        const oldDir = path.join(tempDir, "old");
-        const newDir = path.join(tempDir, "new");
-        const src = path.join(oldDir, "big.bin");
-        const dest = path.join(newDir, "big.bin");
-        await fse.outputFile(src, "payload");
+    it("leaves the destination untouched when an exclusive copy fails before creating it", async () => {
+        const src = path.join(tempDir, "source");
+        const dest = path.join(tempDir, "destination");
+        await fse.writeFile(src, "payload");
+        await fse.writeFile(dest, "existing");
+        vi.spyOn(originalFs.promises, "link").mockRejectedValueOnce(
+            Object.assign(new Error("cross-device link"), { code: "EXDEV" }),
+        );
+        const denied = Object.assign(new Error("access denied"), { code: "EACCES" });
+        vi.spyOn(originalFs.promises, "copyFile").mockRejectedValueOnce(denied);
 
-        const exdev = Object.assign(new Error("cross-device link"), { code: "EXDEV" });
-        const ebusy = Object.assign(new Error("resource busy"), { code: "EBUSY" });
-        vi.spyOn(originalFs.promises, "link").mockRejectedValueOnce(exdev);
-        const realUnlink = originalFs.promises.unlink.bind(originalFs.promises);
-        vi.spyOn(originalFs.promises, "unlink").mockImplementation(async (target) => {
-            if (path.resolve(String(target)) === path.resolve(src)) {
-                throw ebusy;
-            }
-            return realUnlink(target);
-        });
-
-        await expect(moveFileExclusive(src, dest)).rejects.toMatchObject({ code: "EBUSY" });
-        expect(fs.readFileSync(src, "utf8")).toBe("payload");
-        expect(await pathExists(dest)).toBe(false);
+        await expect(moveFileExclusive(src, dest)).rejects.toBe(denied);
+        expect(await fse.readFile(dest, "utf8")).toBe("existing");
+        expect(await fse.readFile(src, "utf8")).toBe("payload");
     });
+
+    it.each(["link", "copy"])(
+        "retains a replaced destination when unlinking the source fails after %s",
+        async (method) => {
+            const oldDir = path.join(tempDir, "old");
+            const newDir = path.join(tempDir, "new");
+            const src = path.join(oldDir, "big.bin");
+            const dest = path.join(newDir, "big.bin");
+            await fse.outputFile(src, "payload");
+
+            const ebusy = Object.assign(new Error("resource busy"), { code: "EBUSY" });
+            if (method === "copy") {
+                vi.spyOn(originalFs.promises, "link").mockRejectedValueOnce(
+                    Object.assign(new Error("cross-device link"), { code: "EXDEV" }),
+                );
+            }
+            const realUnlink = originalFs.promises.unlink.bind(originalFs.promises);
+            vi.spyOn(originalFs.promises, "unlink").mockImplementation(async (target) => {
+                if (path.resolve(String(target)) === path.resolve(src)) {
+                    await realUnlink(dest);
+                    await fse.writeFile(dest, "replacement");
+                    throw ebusy;
+                }
+                return realUnlink(target);
+            });
+
+            await expect(
+                executeRelocationMoves({
+                    moves: [{ src, dest }],
+                    oldSavePath: oldDir,
+                }),
+            ).rejects.toMatchObject({
+                cause: { code: "EBUSY", cleanupFailedDest: dest },
+                rollbackState: "partial-rollback",
+                rollbackErrors: [{ src, dest, message: expect.stringContaining(dest) }],
+            });
+            expect(fs.readFileSync(src, "utf8")).toBe("payload");
+            expect(await fse.readFile(dest, "utf8")).toBe("replacement");
+        },
+    );
 
     it("treats '..'-prefixed child folders as inside the parent while rejecting parent traversal", async () => {
         const parent = path.join(tempDir, "kdtmp-12345678");
@@ -310,8 +343,11 @@ describe("download relocation helpers", () => {
         ).rejects.toThrow("다른 다운로드와 겹치는 파일");
     });
 
-    it("distinguishes renameable direct target conflicts from folder-level blocks", () => {
+    it("distinguishes renameable direct target conflicts from folder-level blocks", async () => {
         const root = path.join(tempDir, "direct-classify");
+        await fse.ensureDir(root);
+        const alias = path.join(tempDir, "alias");
+        await fse.symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
         const tempRoot = path.join(root, "kdtmp-12345678");
         const reservedFile = path.join(root, "taken.bin");
         const registry = new RelocationPathRegistry();
@@ -330,6 +366,13 @@ describe("download relocation helpers", () => {
         ).toBe("blocked-ancestor-file");
         expect(registry.checkDirectTargetConflict(tempRoot, root)).toBe("renameable");
         expect(registry.checkDirectTargetConflict(reservedFile, root)).toBe("renameable");
+        expect(registry.checkDirectTargetConflict(path.join(alias, "taken.bin"), alias)).toBe(
+            "renameable",
+        );
+        const nested = path.join(alias, "kdtmp-12345678", "missing");
+        expect(registry.checkDirectTargetConflict(path.join(nested, "a.bin"), nested)).toBe(
+            "blocked-exclusive-dir",
+        );
         expect(registry.checkDirectTargetConflict(path.join(root, "free.bin"), root)).toBe("none");
     });
 });
