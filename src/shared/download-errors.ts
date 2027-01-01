@@ -8,6 +8,7 @@ export const EXTENDED_SHARE_PASSWORD_REQUIRED_ERROR =
     "Password is required for this extended share information.";
 export const EXTENDED_SHARE_INVALID_PASSWORD_ERROR =
     "Incorrect password or corrupted extended share information.";
+export const SAVE_PATH_STOP_CONFIRMATION_REQUIRED = "SAVE_PATH_STOP_CONFIRMATION_REQUIRED";
 
 /** Unix seconds far enough that transfer.it collections are never treated as expired. */
 export const COLLECTION_EXPIRES_NEVER = 4_102_444_800; // 2100-01-01 UTC
@@ -67,4 +68,9 @@ export function isExtendedShareInvalidPasswordError(error: unknown) {
         cause === EXTENDED_SHARE_INVALID_PASSWORD_ERROR ||
         cause.endsWith(EXTENDED_SHARE_INVALID_PASSWORD_ERROR)
     );
+}
+
+export function isSavePathStopConfirmationRequiredError(error: unknown) {
+    const cause = getIpcErrorCause(error);
+    return cause === SAVE_PATH_STOP_CONFIRMATION_REQUIRED;
 }

@@ -110,6 +110,7 @@ export class DownloadScheduler {
     private readonly fileRuns = new Set<{ collectionId: string; run: Promise<void> }>();
     private readonly manualCollections = new Set<string>();
     private readonly manualFiles = new Set<string>();
+    private readonly suspendedCollections = new Set<string>();
     private readonly progressBatcher: TransferProgressBatcher;
     private readonly segmentPool: GlobalSegmentPool;
     private readonly transferPool: TransferChunkPool;
@@ -253,6 +254,10 @@ export class DownloadScheduler {
         return this.fileControllers.size > 0;
     }
 
+    public isFileActive(fileId: string) {
+        return this.fileControllers.has(fileId);
+    }
+
     public markCollectionProgress(collectionId: string) {
         this.progressBatcher.markCollection(collectionId);
     }
@@ -325,6 +330,43 @@ export class DownloadScheduler {
     }
 
     /**
+     * Temporarily stops the collection and waits until every active run settles so files on disk
+     * can be moved safely, without overwriting persisted pause/error state in the database.
+     */
+    public async suspendCollection(collectionId: string) {
+        this.suspendedCollections.add(collectionId);
+        this.manualCollections.delete(collectionId);
+        for (const fileId of this.activeFilesByCollection.get(collectionId) ?? []) {
+            this.segmentPool.cancelSession(fileId);
+            this.transferPool.cancelSession(fileId);
+            this.fileControllers.get(fileId)?.abort();
+            this.metrics.clearFile(fileId);
+            this.clearFileStartTracking(fileId);
+        }
+        while (true) {
+            const runs = [...this.fileRuns]
+                .filter((entry) => entry.collectionId === collectionId)
+                .map((entry) => entry.run);
+            if (runs.length === 0) {
+                break;
+            }
+            await Promise.allSettled(runs);
+        }
+        this.deactivateCollectionTransfer(collectionId);
+        this.clearProviderState(collectionId);
+        this.clearCollectionStartTracking(collectionId);
+        this.stopCollectionTimer(collectionId);
+        this.progressBatcher.deactivate(collectionId);
+    }
+
+    public resumeSuspendedCollection(collectionId: string, shouldSchedule: boolean) {
+        this.suspendedCollections.delete(collectionId);
+        if (shouldSchedule) {
+            this.requestSchedule();
+        }
+    }
+
+    /**
      * Aborts the collection's running files and resolves once their runs have settled, so the
      * caller can delete rows and part files without an aborted run recreating them afterwards.
      */
@@ -393,7 +435,9 @@ export class DownloadScheduler {
 
     private async pumpOnce() {
         const settings = await this.getSettings();
-        const collections = this.repository.listRunnableCollections();
+        const collections = this.repository
+            .listRunnableCollections()
+            .filter((collection) => !this.suspendedCollections.has(collection.id));
         const maxActiveFileSessions = Math.max(settings.requestPoolSize, collections.length);
         this.segmentPool.resize(settings.requestPoolSize);
         this.transferPool.start(settings.requestPoolSize);
@@ -453,6 +497,9 @@ export class DownloadScheduler {
     }
 
     private tryStartFile(collection: DownloadCollectionRow, settings: SchedulerSettings) {
+        if (this.suspendedCollections.has(collection.id)) {
+            return false;
+        }
         const nextFile = this.pickNextFile(collection.id);
         if (!nextFile) {
             return false;

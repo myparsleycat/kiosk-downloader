@@ -11,6 +11,7 @@ import type { ExpandPathsResult, TitleBarOverlaySyncOptions } from "./types";
 export type IpcHandlers = {
     "browserExtension:getStatus": BrowserExtensionService["getStatus"];
     "browserExtension:takeRequests": BrowserExtensionService["takeRequests"];
+    "download:changeSavePath": DownloadService["changeSavePath"];
     "download:create": DownloadService["create"];
     "download:discardDraft": DownloadService["discardDraft"];
     "download:exportCollection": DownloadService["exportCollection"];

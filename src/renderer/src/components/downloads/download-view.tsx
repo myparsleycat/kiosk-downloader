@@ -8,6 +8,7 @@ import {
   ContextMenuTrigger,
 } from "@renderer/components/ui/context-menu";
 import { ScrollArea } from "@renderer/components/ui/scroll-area";
+import { useChangeDownloadSavePath } from "@renderer/hooks/use-change-download-save-path";
 import { useConfirmDownloadStop } from "@renderer/hooks/use-confirm-download-stop";
 import { useRemoveTransfer } from "@renderer/hooks/use-remove-transfer";
 import { isBulkPausable, isBulkStartable, runBulkItemActions } from "@renderer/lib/bulk-transfer";
@@ -18,6 +19,7 @@ import {
   DownloadIcon,
   FilterIcon,
   FolderOpenIcon,
+  FolderPenIcon,
   ImportIcon,
   PauseIcon,
   PlayIcon,
@@ -92,10 +94,17 @@ export function DownloadView({
     dialog: stopDialog,
     open: stopDialogOpen,
   } = useConfirmDownloadStop();
+  const {
+    changeSavePath,
+    isChanging: isChangingSavePath,
+    hasChanging: hasChangingSavePath,
+    dialog: savePathDialog,
+    open: savePathDialogOpen,
+  } = useChangeDownloadSavePath();
   const [pendingAction, setPendingAction] = React.useState(false);
   const [bulkAction, setBulkAction] = React.useState<"start" | "pause" | null>(null);
   const actionBusy = pendingAction || bulkAction !== null || removing || confirming;
-  const busy = actionBusy || stopDialogOpen;
+  const busy = actionBusy || hasChangingSavePath || stopDialogOpen || savePathDialogOpen;
 
   const runAction = async (action: () => Promise<unknown>, success?: string) => {
     if (actionBusy) return;
@@ -113,7 +122,7 @@ export function DownloadView({
   };
 
   const runBulk = async (kind: "start" | "pause", action: () => Promise<void>) => {
-    if (actionBusy) return;
+    if (actionBusy || hasChangingSavePath) return;
     setBulkAction(kind);
     try {
       await action();
@@ -242,6 +251,7 @@ export function DownloadView({
                     {(item.status === "downloading" || item.status === "inflating") &&
                     collectionTransferControl(item) ? (
                       <ContextMenuItem
+                        disabled={isChangingSavePath(item.id)}
                         onClick={() =>
                           runWithStopConfirmation(
                             collectionTransferControl(item),
@@ -264,6 +274,7 @@ export function DownloadView({
                       item.status === "queued" ||
                       item.status === "error" ? (
                       <ContextMenuItem
+                        disabled={isChangingSavePath(item.id)}
                         onClick={() =>
                           runAction(
                             () =>
@@ -286,6 +297,7 @@ export function DownloadView({
                       </ContextMenuItem>
                     ) : null}
                     <ContextMenuItem
+                      disabled={isChangingSavePath(item.id)}
                       onClick={() =>
                         runAction(() => window.api.invoke("download:openFolder", item.id))
                       }
@@ -293,10 +305,18 @@ export function DownloadView({
                       <FolderOpenIcon />
                       폴더 열기
                     </ContextMenuItem>
+                    <ContextMenuItem
+                      disabled={removing || isChangingSavePath(item.id)}
+                      onClick={() => void changeSavePath(item)}
+                    >
+                      <FolderPenIcon />
+                      저장 경로 변경
+                    </ContextMenuItem>
                     {item.status !== "completed" &&
                       item.collection.provider !== "extended" &&
                       item.collection.provider !== "direct" && (
                         <ContextMenuItem
+                          disabled={isChangingSavePath(item.id)}
                           onClick={() =>
                             runAction(async () => {
                               const result = await window.api.invoke(
@@ -316,7 +336,7 @@ export function DownloadView({
                     <ContextMenuSeparator />
                     <ContextMenuItem
                       variant="destructive"
-                      disabled={removing}
+                      disabled={removing || isChangingSavePath(item.id)}
                       onClick={() => remove(item)}
                     >
                       <Trash2Icon />
@@ -331,9 +351,16 @@ export function DownloadView({
       </div>
 
       <div className="flex-1">
-        <DownloadDetail item={selected} onRemove={remove} removing={removing} />
+        <DownloadDetail
+          item={selected}
+          onRemove={remove}
+          removing={removing}
+          onChangeSavePath={(target) => void changeSavePath(target)}
+          changingSavePath={selected ? isChangingSavePath(selected.id) : false}
+        />
       </div>
       {stopDialog}
+      {savePathDialog}
       {dialog}
     </div>
   );

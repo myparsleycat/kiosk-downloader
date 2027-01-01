@@ -300,6 +300,10 @@ export interface ListZipEntriesPayload {
     zipPassword?: string;
 }
 
+export interface ChangeSavePathOptions {
+    allowResetNonResumable?: boolean;
+}
+
 export type ListZipEntriesResult =
     | { status: "ready"; entries: TreeEntry[] }
     | { status: "passwordRequired"; invalid: boolean }
